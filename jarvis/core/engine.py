@@ -6,6 +6,14 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional
 
+from jarvis.agent import (
+    AgentOrchestrator,
+    AgentTask,
+    AgentTaskState,
+    AgentTaskStore,
+    AutonomyMode,
+    should_use_agent,
+)
 from jarvis.config import Settings
 from jarvis.core.identity import AssistantIdentity, IdentityManager
 from jarvis.core.ollama_client import (
@@ -81,6 +89,7 @@ class JarvisEngine:
         personality_registry: Optional[PersonalityRegistry] = None,
         tool_registry: Optional[ToolRegistry] = None,
         memory_store: Optional[SQLiteMemoryStore] = None,
+        agent_orchestrator: Optional[AgentOrchestrator] = None,
     ) -> None:
         self.settings = settings
         self.identity_manager = identity_manager or IdentityManager(
@@ -116,6 +125,19 @@ class JarvisEngine:
         self.capabilities.memory_store = self.memory
         self.tools = tool_registry or create_default_tool_registry()
         register_memory_tools(self.tools, self.memory)
+        self.agent = agent_orchestrator or AgentOrchestrator(
+            ollama=self.ollama,
+            tools=self.tools,
+            memory=self.memory,
+            store=AgentTaskStore(db_path=settings.agent_db_path),
+            default_autonomy=AutonomyMode(settings.autonomy_mode),
+            max_steps=settings.agent_max_steps,
+            max_tool_calls=settings.agent_max_tool_calls,
+            max_replans=settings.agent_max_replans,
+            step_timeout_seconds=settings.agent_step_timeout_seconds,
+            max_step_retries=settings.agent_max_step_retries,
+        )
+        self.capabilities.task_executor = self.agent
         self.identity_manager.subscribe(self._on_identity_changed)
         self.personalities.subscribe(self._on_personality_changed)
 
@@ -309,13 +331,25 @@ class JarvisEngine:
         cleaned_message: str,
         session_id: str,
     ) -> Optional[str]:
-        """Allow voice/text 'approve' or 'cancel' to resolve the latest pending approval."""
+        """Allow voice/text 'approve' or 'cancel' to resolve pending agent tasks or tool approvals."""
+        low = cleaned_message.lower().strip(" .,!?")
+        is_approve = low in ("approve", "yes", "confirm", "proceed", "go ahead", "yes approve", "do it")
+        is_deny = low in ("deny", "cancel", "no", "reject", "abort", "don't")
+
+        if is_approve or is_deny:
+            active_agent = await self.agent.get_active_task(session_id=session_id)
+            if active_agent is not None and active_agent.state == AgentTaskState.WAITING_FOR_APPROVAL:
+                if is_approve:
+                    updated = await self.agent.approve_task(active_agent.task_id)
+                    return self._format_agent_reply(updated, self.identity.address_user_as)
+                cancelled = await self.agent.cancel_task(active_agent.task_id)
+                return f"Cancelled task {cancelled.task_id}."
+
         pending = self.tools.approvals.get_pending(session_id=session_id)
         if not pending:
             return None
-        low = cleaned_message.lower().strip(" .,!?")
         latest = pending[-1]
-        if low in ("approve", "yes", "confirm", "proceed", "go ahead", "yes approve", "do it"):
+        if is_approve:
             self.tools.approvals.approve(latest.approval_id)
             res = await self.tools.execute(
                 latest.tool_name,
@@ -325,10 +359,25 @@ class JarvisEngine:
                 approval_id=latest.approval_id,
             )
             return res.output
-        if low in ("deny", "cancel", "no", "reject", "abort", "don't"):
+        if is_deny:
             self.tools.approvals.deny(latest.approval_id)
             return f"Cancelled pending action: {latest.summary}."
         return None
+
+    @staticmethod
+    def _format_agent_reply(task: AgentTask, address_user_as: str) -> str:
+        if task.state == AgentTaskState.WAITING_FOR_APPROVAL:
+            if task.pending_approval_id:
+                return (
+                    f"Confirmation required for task {task.task_id} (approval {task.pending_approval_id}), "
+                    f"{address_user_as}. Say 'approve' to proceed or 'cancel' to abort."
+                )
+            steps_txt = "; ".join(s.title for s in (task.plan.steps if task.plan else []))
+            return (
+                f"Plan ready for '{task.objective}': {steps_txt}. "
+                f"Say 'approve' to begin, {address_user_as}."
+            )
+        return task.final_summary or f"Task {task.task_id} finished with state {task.state.value}."
 
     async def chat(
         self,
@@ -340,8 +389,9 @@ class JarvisEngine:
         approval_id: Optional[str] = None,
         trusted_speaker: bool = True,
         speaker_id: str = "owner",
+        force_agent: bool = False,
     ) -> EngineReply:
-        """Process a user message with memory retrieval and optional native Ollama tool calling."""
+        """Process a user message with memory retrieval, optional agent planning, and tool calling."""
         cleaned = user_message.strip()
         if not cleaned:
             raise ValueError("User message cannot be empty.")
@@ -366,6 +416,23 @@ class JarvisEngine:
                     content=approval_reply,
                     model=self.settings.ollama_model,
                     message_count=session.message_count,
+                )
+
+            if force_agent or should_use_agent(cleaned):
+                task = await self.agent.create_and_run_task(
+                    cleaned,
+                    session_id=session.session_id,
+                    personality_id=self.active_personality.id,
+                )
+                reply_text = self._format_agent_reply(task, current_identity.address_user_as)
+                await self.sessions.append_message(session.session_id, "assistant", reply_text)
+                return EngineReply(
+                    session_id=session.session_id,
+                    assistant_name=current_identity.assistant_name,
+                    content=reply_text,
+                    model=self.settings.ollama_model,
+                    message_count=session.message_count,
+                    pending_approval_id=task.pending_approval_id,
                 )
 
         retrieved = (
@@ -486,8 +553,9 @@ class JarvisEngine:
         on_tool_status: Optional[Callable[[str], None]] = None,
         trusted_speaker: bool = True,
         speaker_id: str = "owner",
+        force_agent: bool = False,
     ) -> AsyncIterator[EngineStreamEvent]:
-        """Process a user message with memory retrieval, tool calling, and streaming."""
+        """Process a user message with memory retrieval, optional agent planning, and streaming."""
         cleaned = user_message.strip()
         if not cleaned:
             raise ValueError("User message cannot be empty.")
@@ -509,6 +577,33 @@ class JarvisEngine:
                 yield EngineStreamEvent(
                     session_id=session.session_id,
                     content=approval_reply,
+                    done=True,
+                    assistant_name=current_identity.assistant_name,
+                    model=self.settings.ollama_model,
+                    message_count=session.message_count,
+                )
+                return
+
+            if force_agent or should_use_agent(cleaned):
+                def _on_agent_ev(ev) -> None:
+                    if on_tool_status is not None:
+                        on_tool_status(ev.message)
+
+                self.agent.subscribe(_on_agent_ev)
+                try:
+                    task = await self.agent.create_and_run_task(
+                        cleaned,
+                        session_id=session.session_id,
+                        personality_id=self.active_personality.id,
+                    )
+                finally:
+                    self.agent.unsubscribe(_on_agent_ev)
+
+                reply_text = self._format_agent_reply(task, current_identity.address_user_as)
+                await self.sessions.append_message(session.session_id, "assistant", reply_text)
+                yield EngineStreamEvent(
+                    session_id=session.session_id,
+                    content=reply_text,
                     done=True,
                     assistant_name=current_identity.assistant_name,
                     model=self.settings.ollama_model,

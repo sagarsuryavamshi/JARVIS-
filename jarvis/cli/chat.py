@@ -68,6 +68,9 @@ def _print_help(assistant_name: str) -> None:
             "[bold]/identity k=v ...[/bold]     Update identity field(s) at runtime\n"
             "[bold]/identity reload[/bold]      Reload identity from config/identity.json\n"
             "[bold]/new[/bold]                  Start a new conversation session\n"
+            "[bold]/agent <goal>[/bold]         Run an autonomous multi-step agent task\n"
+            "[bold]/tasks[/bold]                List autonomous agent tasks\n"
+            "[bold]/autonomy <mode>[/bold]      Set autonomy (assisted|intelligent|autonomous)\n"
             "[bold]/memory[/bold]               Inspect permanent memory stats\n"
             "[bold]/voice[/bold]                Switch to real-time voice mode (Ctrl+C to return)\n"
             "[bold]/clear[/bold]                Clear messages in current session\n"
@@ -189,6 +192,34 @@ async def _run_local_chat(settings: Settings) -> int:
                 if cmd == "/memory":
                     stats = await engine.memory.get_stats()
                     console.print(stats)
+                    continue
+                if cmd == "/tasks":
+                    tasks = await engine.agent.list_tasks(limit=10)
+                    for t in tasks:
+                        console.print(f"[{t.task_id}] {t.state.value} ({int(t.progress*100)}%) — {t.objective}")
+                    continue
+                if cmd == "/autonomy":
+                    from jarvis.agent import AutonomyMode
+
+                    if not arg:
+                        console.print(f"Current autonomy mode: [bold]{engine.agent.autonomy_mode.value}[/bold]")
+                    else:
+                        try:
+                            m = engine.agent.set_autonomy_mode(AutonomyMode(arg.lower()))
+                            console.print(f"[green]Autonomy mode set to:[/green] [bold]{m.value}[/bold]")
+                        except ValueError:
+                            console.print("[red]Valid modes: assisted, intelligent, autonomous[/red]")
+                    continue
+                if cmd == "/agent":
+                    if not arg:
+                        console.print("[red]Usage: /agent <objective>[/red]")
+                        continue
+                    task = await engine.agent.create_and_run_task(
+                        arg,
+                        session_id=session.session_id,
+                        personality_id=engine.active_personality.id,
+                    )
+                    console.print(f"[bold]{task.state.value}[/bold]:\n{task.final_summary}")
                     continue
                 if cmd == "/voice":
                     await _run_voice_session(engine, settings, session.session_id)
@@ -493,9 +524,10 @@ async def _run_voice_mode(settings: Settings, standby: bool = False) -> int:
             for p in engine.personalities.list_personalities(include_disabled=False)
             for phrase in p.all_wake_phrases()
         ]
+        mode_tag = "Hands-free (no wake word)" if settings.hands_free_mode else f"Standby ({settings.standby_timeout_seconds:.0f}s timeout)"
         console.print(
-            f"[green]Standby active[/green] | Wake phrases: [bold]{', '.join(phrases)}[/bold]\n"
-            "[dim]Say 'Go to sleep' to return to standby, press Shift to interrupt, Ctrl+C to quit.[/dim]\n"
+            f"[green]{mode_tag}[/green] | Wake phrases: [bold]{', '.join(phrases)}[/bold]\n"
+            "[dim]Say 'Hands-free mode' / 'Require wake word' to toggle, 'Go to sleep' for standby, Shift to interrupt, Ctrl+C to quit.[/dim]\n"
         )
         await pipeline.run_wake_word_loop()
         return 0
@@ -743,6 +775,11 @@ def main() -> int:
         help="Start in always-ready multi-personality wake-word standby mode (Phase 3).",
     )
     parser.add_argument(
+        "--hands-free",
+        action="store_true",
+        help="Start in continuous hands-free listening mode without wake-word gating after pauses.",
+    )
+    parser.add_argument(
         "--log-level",
         default=None,
         help="Override log level (DEBUG, INFO, WARNING, ERROR).",
@@ -759,7 +796,9 @@ def main() -> int:
     initial_identity = IdentityManager(config_path=settings.identity_config_path).get_identity()
     _print_banner(initial_identity, settings, args.server)
 
-    if args.standby:
+    if args.hands_free:
+        settings.hands_free_mode = True
+    if args.standby or args.hands_free:
         return asyncio.run(_run_voice_mode(settings, standby=True))
     if args.voice:
         return asyncio.run(_run_voice_mode(settings, standby=False))

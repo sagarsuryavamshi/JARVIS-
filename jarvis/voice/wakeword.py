@@ -43,6 +43,17 @@ def generate_activation_chime(
     return np.concatenate([tone1, gap, tone2]).astype(np.float32)
 
 
+def generate_standby_chime(sample_rate: int = 24000) -> np.ndarray:
+    """Synthesize a gentle descending two-tone cue when returning to standby."""
+    dur = 0.08
+    t = np.linspace(0.0, dur, int(sample_rate * dur), endpoint=False, dtype=np.float32)
+    env = np.sin(np.pi * t / dur).astype(np.float32)
+    tone1 = 0.11 * np.sin(2.0 * np.pi * 659.25 * t) * env
+    tone2 = 0.11 * np.sin(2.0 * np.pi * 440.0 * t) * env
+    gap = np.zeros(int(sample_rate * 0.02), dtype=np.float32)
+    return np.concatenate([tone1, gap, tone2]).astype(np.float32)
+
+
 class WakeWordDetector:
     """Simultaneously detects multiple personality wake phrases via Sherpa-ONNX KWS."""
 

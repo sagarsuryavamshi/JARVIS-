@@ -7,7 +7,7 @@ Qwen3:8b (Q4_K_M, ~5.2 GB weights) via local Ollama.
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, Literal, Optional, Union
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -86,7 +86,9 @@ class Settings(BaseSettings):
     kws_keywords_threshold: float = Field(default=0.12, ge=0.01, le=1.0)
     kws_num_threads: int = Field(default=2, ge=1, le=8)
     wake_cooldown_seconds: float = Field(default=2.0, ge=0.5, le=10.0)
-    standby_timeout_seconds: float = Field(default=30.0, ge=5.0, le=300.0)
+    standby_timeout_seconds: float = Field(default=120.0, ge=5.0, le=1800.0)
+    hands_free_mode: bool = False
+    standby_cue_enabled: bool = True
     play_activation_chime: bool = True
     speak_wake_greeting: bool = True
 
@@ -112,6 +114,15 @@ class Settings(BaseSettings):
     memory_min_relevance: float = Field(default=0.35, ge=0.0, le=1.0)
     memory_dedup_threshold: float = Field(default=0.90, ge=0.5, le=0.99)
     memory_summarize_after_messages: int = Field(default=16, ge=6, le=100)
+
+    # Phase 6: Autonomous Agent Intelligence & Multi-Step Execution
+    autonomy_mode: Literal["assisted", "intelligent", "autonomous"] = "intelligent"
+    agent_db_path: str = "data/agent_tasks.db"
+    agent_max_steps: int = Field(default=8, ge=1, le=20)
+    agent_max_tool_calls: int = Field(default=12, ge=1, le=30)
+    agent_max_replans: int = Field(default=2, ge=0, le=5)
+    agent_step_timeout_seconds: float = Field(default=35.0, ge=5.0, le=180.0)
+    agent_max_step_retries: int = Field(default=1, ge=0, le=3)
 
     @field_validator("ollama_base_url")
     @classmethod

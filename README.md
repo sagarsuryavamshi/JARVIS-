@@ -1,6 +1,6 @@
 # J.A.R.V.I.S. / FRIDAY — Local-First Personal AI Assistant
 
-**Completed Phases: 1 (Core Intelligence), Dynamic Identity, 2 (Real-Time Voice), 3 (Multi-Personality & Wake Word), 3.5 (Speaker Verification), 4 (macOS Control & Tools), 5 (Permanent Memory), and Cross-Platform Architecture Readiness.**
+**Completed Phases: 1 (Core Intelligence), Dynamic Identity, 2 (Real-Time Voice), 3 (Multi-Personality & Wake Word), 3.5 (Speaker Verification), 4 (macOS Control & Tools), 5 (Permanent Memory), Cross-Platform Architecture Readiness, and 6 (Autonomous Agent Intelligence & Multi-Step Execution).**
 
 J.A.R.V.I.S. is a 100% local-first personal AI assistant built for Apple Silicon (macOS, 16 GB unified memory) using Python 3.12, FastAPI, Ollama (`qwen3:8b` & `nomic-embed-text`), `whisper.cpp`, `Kokoro-82M`, `Silero VAD`, and `Sherpa-ONNX`. There are **zero paid or external API dependencies**.
 
@@ -180,6 +180,12 @@ ollama pull nomic-embed-text
 - **Platform Adapters & Hardware Detection** (`jarvis/platform/`): Isolates macOS-specific automation behind `PlatformAdapter`, provides `detect_hardware_profile()` (`GET /system/hardware`), and separates code, model assets, config, and private user data via `resolve_app_paths()` (supporting `JARVIS_DATA_DIR`, `JARVIS_MODELS_DIR`, `JARVIS_CONFIG_DIR`, `JARVIS_LOGS_DIR` for future Tauri packaging).
 - **Redistribution & Privacy**: See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). Personal memories, voice embeddings, credentials, and logs are excluded from builds via `.gitignore`.
 
+### 10. Phase 6: Autonomous Agent & Multi-Step Execution
+- **Goal-Oriented DAG Orchestrator** (`jarvis/agent/`): Routes simple chat and single-tool commands on the fast path via `should_use_agent()`, while complex objectives use `AgentPlanner` and `AgentOrchestrator` (`Understand -> Plan -> Execute -> Observe -> Evaluate -> Replan -> Verify`).
+- **Execution & Safety**: Executes independent safe steps concurrently and dependent or approval-gated steps sequentially (`{{step_id.output}}` passing), prevents duplicate non-idempotent executions, enforces bounded retries/budgets, and validates every tool call through `ToolRegistry` and `SecurityEngine`.
+- **Autonomy Modes**: `ASSISTED` (approve full plan before execution), `INTELLIGENT` (default — auto-run safe steps, prompt for consequential actions), and `AUTONOMOUS` (execute within strict budgets and permission boundaries).
+- **Persistence, Voice, API & CLI**: SQLite WAL checkpoints (`PENDING`, `PLANNING`, `RUNNING`, `WAITING_FOR_APPROVAL`, `PAUSED`, `COMPLETED`, `PARTIALLY_COMPLETED`, `FAILED`, `CANCELLED`) with safe restart recovery; shared JARVIS/FRIDAY task state; owner-verified voice commands (`"What are you doing?"`, `"Show task progress"`, `"Pause task"`, `"Resume task"`, `"Cancel task"`); FastAPI endpoints (`POST /agent/tasks`, `GET /agent/tasks`, `GET /agent/tasks/{task_id}`, `GET /agent/tasks/{task_id}/stream`, `POST /agent/tasks/{task_id}/approve|pause|resume|cancel`, `PATCH /agent/autonomy`); and CLI `/agent`, `/tasks`, `/autonomy`.
+
 Or connect the text CLI to a running FastAPI server:
 ```bash
 uvicorn jarvis.main:app --host 127.0.0.1 --port 8000
@@ -223,6 +229,8 @@ Changes to `config/identity.json` are picked up automatically on the next turn, 
 ```bash
 pytest -v
 ```
+Full regression suite verified across Phases 1–6 (including live `qwen3:8b` integration and voice standby UX): **63 passed**.
+
 To run only unit/API tests without hitting the live Ollama daemon:
 ```bash
 pytest -v -m "not integration"

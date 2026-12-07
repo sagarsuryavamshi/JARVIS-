@@ -27,7 +27,12 @@ from jarvis.voice.stt import WhisperSTT
 from jarvis.voice.text_stream import ReasoningFilter, SentenceChunker
 from jarvis.voice.tts import VoiceSynthesizer
 from jarvis.voice.vad import SileroVAD
-from jarvis.voice.wakeword import WakeWordDetector, WakeWordMatch, generate_activation_chime
+from jarvis.voice.wakeword import (
+    WakeWordDetector,
+    WakeWordMatch,
+    generate_activation_chime,
+    generate_standby_chime,
+)
 
 logger = logging.getLogger("jarvis.voice.pipeline")
 
@@ -39,6 +44,11 @@ _PUNCT_STRIP_RE = re.compile(r"[^\w\s]")
 SLEEP_PHRASES = {"go to sleep", "go to sleep now", "stop listening", "goodbye", "bye", "standby"}
 STOP_SPEAKING_PHRASES = {"stop speaking", "be quiet", "quiet", "shut up", "silence", "stop"}
 CANCEL_TASK_PHRASES = {"cancel task", "cancel", "abort task"}
+PAUSE_TASK_PHRASES = {"pause task", "pause the task"}
+RESUME_TASK_PHRASES = {"resume task", "resume the task", "continue task"}
+TASK_STATUS_PHRASES = {"what are you doing", "show task progress", "task progress", "task status"}
+HANDS_FREE_ON_PHRASES = {"hands free mode", "enable hands free", "stay awake", "no wake word"}
+HANDS_FREE_OFF_PHRASES = {"require wake word", "disable hands free", "wake word mode"}
 EMERGENCY_STOP_PHRASES = {"emergency stop", "abort everything", "halt all"}
 
 
@@ -136,6 +146,7 @@ class VoicePipeline:
         self._on_transcript = on_transcript
         self._stop_requested = False
         self._muted = False
+        self._hands_free_mode = bool(self.settings.hands_free_mode)
         self._turn_interrupted = False
         self._pending_wake_switch: Optional[WakeWordMatch] = None
 
@@ -146,6 +157,23 @@ class VoicePipeline:
     @property
     def is_muted(self) -> bool:
         return self._muted
+
+    @property
+    def hands_free_mode(self) -> bool:
+        return self._hands_free_mode
+
+    def set_hands_free(self, enabled: bool) -> bool:
+        """Toggle hands-free (no-wake-word) continuous listening mode."""
+        self._hands_free_mode = bool(enabled)
+        self.settings.hands_free_mode = self._hands_free_mode
+        detail = (
+            "Hands-free mode enabled (no wake word required)."
+            if self._hands_free_mode
+            else "Wake-word mode enabled."
+        )
+        if self._state in (VoiceState.STANDBY, VoiceState.LISTENING, VoiceState.ACTIVATED):
+            self._set_state(self._state, detail)
+        return self._hands_free_mode
 
     def set_muted(self, muted: bool) -> None:
         """Mute or unmute standby/listening microphone processing."""
@@ -248,6 +276,17 @@ class VoicePipeline:
         self.mic.flush()
         self.vad.reset_states()
 
+    async def _play_standby_cue(self, reason: str) -> None:
+        """Emit a visible and optional audible cue when returning to standby or rejecting wake."""
+        self._set_state(VoiceState.STANDBY, reason)
+        if self.settings.standby_cue_enabled:
+            try:
+                chime = generate_standby_chime(24000)
+                self.player.reset()
+                await self.player.play(chime, 24000)
+            except Exception as exc:  # pragma: no cover
+                logger.debug("Standby cue playback skipped: %s", exc)
+
     async def _verify_speaker(self, audio: np.ndarray) -> VerificationResult:
         """Run speaker verification + overlap/echo checks off the event loop."""
         return await asyncio.to_thread(self.speaker_verifier.verify, audio, self.settings.voice_sample_rate)
@@ -279,7 +318,11 @@ class VoicePipeline:
         self._set_state(VoiceState.LISTENING, "Listening...")
 
         while not self._stop_requested and not self._muted:
-            frame = await self.mic.read_frame(timeout=0.25)
+            try:
+                frame = await self.mic.read_frame(timeout=0.25)
+            except AudioDeviceError:
+                await self._recover_microphone()
+                continue
             if frame is None:
                 if (
                     not in_speech
@@ -617,6 +660,9 @@ class VoicePipeline:
                             ver.reason,
                             ver.score,
                         )
+                        await self._play_standby_cue(
+                            f"Wake phrase ignored ({ver.reason}); say wake phrase clearly."
+                        )
                         self.wake_detector.reset()
                         wake_ring_buf.clear()
                         continue
@@ -760,51 +806,57 @@ class VoicePipeline:
             await self.mic.start()
 
             while not self._stop_requested:
-                match = await self._wait_for_wake_word()
-                if match is None or self._stop_requested:
-                    break
-
-                current = self.engine.active_personality
-                if match.personality_id != current.id:
-                    profile = await self.switch_personality(match.personality_id)
-                else:
-                    profile = current
-
-                self._set_state(
-                    VoiceState.ACTIVATED,
-                    f"{profile.assistant_name} activated ({profile.wake_phrase})",
-                )
-
-                if self.settings.play_activation_chime:
-                    chime = generate_activation_chime(is_secondary=(profile.id != "jarvis"))
-                    self.player.reset()
-                    await self.player.play(chime, 24000)
-
-                if match.pre_captured_command:
-                    self._emit_transcript("You", match.pre_captured_command)
-                    await self.respond_and_speak(match.pre_captured_command, session.session_id)
+                if self._hands_free_mode:
                     immediate_audio = None
                 else:
-                    # Check briefly (~0.65s) if the user is already speaking an immediate command
-                    immediate_audio = await self.capture_utterance(inactivity_timeout=0.65)
-                    if immediate_audio is None and not self._stop_requested and not self._muted:
-                        if self.settings.speak_wake_greeting:
-                            await self._speak_short(profile.greeting)
+                    match = await self._wait_for_wake_word()
+                    if match is None or self._stop_requested:
+                        break
 
-                # Continuous follow-up conversation until inactivity timeout or sleep command
+                    current = self.engine.active_personality
+                    if match.personality_id != current.id:
+                        profile = await self.switch_personality(match.personality_id)
+                    else:
+                        profile = current
+
+                    self._set_state(
+                        VoiceState.ACTIVATED,
+                        f"{profile.assistant_name} activated ({profile.wake_phrase})",
+                    )
+
+                    if self.settings.play_activation_chime:
+                        chime = generate_activation_chime(is_secondary=(profile.id != "jarvis"))
+                        self.player.reset()
+                        await self.player.play(chime, 24000)
+
+                    if match.pre_captured_command:
+                        self._emit_transcript("You", match.pre_captured_command)
+                        await self.respond_and_speak(match.pre_captured_command, session.session_id)
+                        immediate_audio = None
+                    else:
+                        # Check briefly (~0.65s) if the user is already speaking an immediate command
+                        immediate_audio = await self.capture_utterance(inactivity_timeout=0.65)
+                        if immediate_audio is None and not self._stop_requested and not self._muted:
+                            if self.settings.speak_wake_greeting:
+                                await self._speak_short(profile.greeting)
+
+                # Continuous follow-up conversation until inactivity timeout, sleep command, or hands-free off
                 pending_audio = immediate_audio
                 while not self._stop_requested and not self._muted:
+                    timeout_s = None if self._hands_free_mode else self.settings.standby_timeout_seconds
                     audio = (
                         pending_audio
                         if pending_audio is not None
-                        else await self.capture_utterance(
-                            inactivity_timeout=self.settings.standby_timeout_seconds
-                        )
+                        else await self.capture_utterance(inactivity_timeout=timeout_s)
                     )
                     pending_audio = None
 
                     if audio is None:
                         logger.info("Inactivity timeout reached; returning to standby.")
+                        if not self._stop_requested and not self._muted:
+                            await self._play_standby_cue(
+                                "Inactivity timeout — returning to standby (say wake phrase to resume)."
+                            )
                         break
 
                     ver = await self._verify_speaker(audio)
@@ -834,9 +886,22 @@ class VoicePipeline:
                     norm = _normalize_command(transcript)
 
                     if _matches_control_phrase(norm, SLEEP_PHRASES):
+                        self.set_hands_free(False)
                         active_p = self.engine.active_personality
                         await self._speak_short(f"Standing by, {active_p.address_user_as}.")
                         break
+
+                    if _matches_control_phrase(norm, HANDS_FREE_ON_PHRASES):
+                        self.set_hands_free(True)
+                        addr = self.engine.active_personality.address_user_as
+                        await self._speak_short(f"Hands-free mode enabled, {addr}. I will stay listening.")
+                        continue
+
+                    if _matches_control_phrase(norm, HANDS_FREE_OFF_PHRASES):
+                        self.set_hands_free(False)
+                        addr = self.engine.active_personality.address_user_as
+                        await self._speak_short(f"Wake-word mode enabled, {addr}.")
+                        continue
 
                     if norm in EMERGENCY_STOP_PHRASES:
                         self.engine.tools.emergency_stop.trigger("Voice emergency stop")
@@ -847,6 +912,46 @@ class VoicePipeline:
 
                     if norm in CANCEL_TASK_PHRASES or norm in STOP_SPEAKING_PHRASES:
                         self.player.stop()
+                        if norm in CANCEL_TASK_PHRASES:
+                            active_task = await self.engine.agent.get_active_task(session_id=session.session_id)
+                            if active_task is not None:
+                                await self.engine.agent.cancel_task(active_task.task_id)
+                                await self._speak_short(f"Task cancelled, {self.engine.active_personality.address_user_as}.")
+                        continue
+
+                    if norm in TASK_STATUS_PHRASES:
+                        active_task = await self.engine.agent.get_active_task(session_id=session.session_id)
+                        addr = self.engine.active_personality.address_user_as
+                        if active_task is None:
+                            await self._speak_short(f"No active multi-step tasks right now, {addr}.")
+                        else:
+                            pct = int(round(active_task.progress * 100))
+                            await self._speak_short(
+                                f"Task {active_task.task_id} is {active_task.state.value.lower()} at {pct} percent, {addr}."
+                            )
+                        continue
+
+                    if norm in PAUSE_TASK_PHRASES:
+                        active_task = await self.engine.agent.get_active_task(session_id=session.session_id)
+                        addr = self.engine.active_personality.address_user_as
+                        if active_task is not None:
+                            await self.engine.agent.pause_task(active_task.task_id)
+                            await self._speak_short(f"Task paused, {addr}.")
+                        else:
+                            await self._speak_short(f"No active task to pause, {addr}.")
+                        continue
+
+                    if norm in RESUME_TASK_PHRASES:
+                        active_task = await self.engine.agent.get_active_task(session_id=session.session_id)
+                        addr = self.engine.active_personality.address_user_as
+                        if active_task is not None:
+                            resumed = await self.engine.agent.resume_task(
+                                active_task.task_id,
+                                personality_id=self.engine.active_personality.id,
+                            )
+                            await self._speak_short(f"Task {resumed.state.value.lower()}, {addr}.")
+                        else:
+                            await self._speak_short(f"No paused task to resume, {addr}.")
                         continue
 
                     # Allow switching personalities mid-conversation by saying e.g. "Hey Friday..."

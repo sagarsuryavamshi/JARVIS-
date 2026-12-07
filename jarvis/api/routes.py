@@ -577,6 +577,133 @@ async def system_hardware() -> dict:
     return hw
 
 
+@router.post("/agent/tasks", tags=["agent"])
+async def create_agent_task(
+    objective: str,
+    session_id: str = "api",
+    autonomy_mode: Optional[str] = None,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Create, plan, and execute an autonomous multi-step task."""
+    from jarvis.agent import AutonomyMode
+
+    mode = AutonomyMode(autonomy_mode) if autonomy_mode else None
+    task = await engine.agent.create_and_run_task(
+        objective,
+        session_id=session_id,
+        personality_id=engine.active_personality.id,
+        autonomy_mode=mode,
+    )
+    return task.model_dump()
+
+
+@router.get("/agent/tasks", tags=["agent"])
+async def list_agent_tasks(
+    session_id: Optional[str] = None,
+    limit: int = 20,
+    engine: JarvisEngine = Depends(get_engine),
+) -> List[dict]:
+    """List persistent multi-step agent tasks."""
+    tasks = await engine.agent.list_tasks(session_id=session_id, limit=limit)
+    return [t.model_dump() for t in tasks]
+
+
+@router.get("/agent/tasks/{task_id}", tags=["agent"])
+async def get_agent_task(task_id: str, engine: JarvisEngine = Depends(get_engine)) -> dict:
+    """Inspect an agent task, its plan, step statuses, and execution history."""
+    task = await engine.agent.get_task(task_id)
+    if task is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found.")
+    return task.model_dump()
+
+
+@router.get("/agent/tasks/{task_id}/stream", tags=["agent"])
+async def stream_agent_task(task_id: str, engine: JarvisEngine = Depends(get_engine)) -> StreamingResponse:
+    """Stream real-time SSE progress events for a task (for Tauri UI / clients)."""
+    import asyncio
+    from dataclasses import asdict
+
+    task = await engine.agent.get_task(task_id)
+    if task is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found.")
+
+    async def _gen() -> AsyncIterator[str]:
+        q: asyncio.Queue = asyncio.Queue()
+
+        def _cb(ev) -> None:
+            if ev.task_id == task_id:
+                q.put_nowait(asdict(ev))
+
+        engine.agent.subscribe(_cb)
+        try:
+            yield f"data: {json.dumps({'task_id': task_id, 'state': task.state.value, 'progress': task.progress})}\n\n"
+            while True:
+                curr = await engine.agent.get_task(task_id)
+                if curr and curr.state.value in ("COMPLETED", "PARTIALLY_COMPLETED", "FAILED", "CANCELLED"):
+                    break
+                try:
+                    item = await asyncio.wait_for(q.get(), timeout=1.0)
+                    yield f"data: {json.dumps(item)}\n\n"
+                except asyncio.TimeoutError:
+                    continue
+        finally:
+            engine.agent.unsubscribe(_cb)
+
+    return StreamingResponse(_gen(), media_type="text/event-stream")
+
+
+@router.post("/agent/tasks/{task_id}/approve", tags=["agent"])
+async def approve_agent_task(
+    task_id: str,
+    approval_id: Optional[str] = None,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    try:
+        task = await engine.agent.approve_task(task_id, approval_id=approval_id)
+        return task.model_dump()
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.post("/agent/tasks/{task_id}/pause", tags=["agent"])
+async def pause_agent_task(task_id: str, engine: JarvisEngine = Depends(get_engine)) -> dict:
+    try:
+        return (await engine.agent.pause_task(task_id)).model_dump()
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.post("/agent/tasks/{task_id}/resume", tags=["agent"])
+async def resume_agent_task(task_id: str, engine: JarvisEngine = Depends(get_engine)) -> dict:
+    try:
+        return (await engine.agent.resume_task(task_id, personality_id=engine.active_personality.id)).model_dump()
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.post("/agent/tasks/{task_id}/cancel", tags=["agent"])
+async def cancel_agent_task(task_id: str, engine: JarvisEngine = Depends(get_engine)) -> dict:
+    try:
+        return (await engine.agent.cancel_task(task_id)).model_dump()
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.patch("/agent/autonomy", tags=["agent"])
+async def set_autonomy_mode(mode: str, engine: JarvisEngine = Depends(get_engine)) -> dict:
+    from jarvis.agent import AutonomyMode
+
+    try:
+        updated = engine.agent.set_autonomy_mode(AutonomyMode(mode.lower()))
+        return {"autonomy_mode": updated.value}
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
 @router.get("/voice/speaker", tags=["voice"])
 async def get_speaker_profile_status(request: Request, engine: JarvisEngine = Depends(get_engine)) -> dict:
     """Inspect owner voice profile enrollment and guest-mode status."""
