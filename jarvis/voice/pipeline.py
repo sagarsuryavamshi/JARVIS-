@@ -1,0 +1,876 @@
+"""Real-time local voice conversation pipeline (Wake Word -> VAD -> Whisper.cpp -> Qwen3:8b -> Kokoro-82M)."""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+import logging
+import queue as thread_queue
+import re
+import time
+from typing import Callable, Optional, Tuple
+
+import numpy as np
+
+from jarvis.config import Settings
+from jarvis.core.engine import JarvisEngine
+from jarvis.personality.registry import PersonalityProfile
+from jarvis.voice.audio import (
+    AudioDeviceError,
+    InterruptibleAudioPlayer,
+    MicrophoneStream,
+    trim_silence,
+)
+from jarvis.voice.speaker import SpeakerVerifier, VerificationResult
+from jarvis.voice.states import VoiceState
+from jarvis.voice.stt import WhisperSTT
+from jarvis.voice.text_stream import ReasoningFilter, SentenceChunker
+from jarvis.voice.tts import VoiceSynthesizer
+from jarvis.voice.vad import SileroVAD
+from jarvis.voice.wakeword import WakeWordDetector, WakeWordMatch, generate_activation_chime
+
+logger = logging.getLogger("jarvis.voice.pipeline")
+
+StateCallback = Callable[[VoiceState, str], None]
+TranscriptCallback = Callable[[str, str], None]
+
+_PUNCT_STRIP_RE = re.compile(r"[^\w\s]")
+
+SLEEP_PHRASES = {"go to sleep", "go to sleep now", "stop listening", "goodbye", "bye", "standby"}
+STOP_SPEAKING_PHRASES = {"stop speaking", "be quiet", "quiet", "shut up", "silence", "stop"}
+CANCEL_TASK_PHRASES = {"cancel task", "cancel", "abort task"}
+EMERGENCY_STOP_PHRASES = {"emergency stop", "abort everything", "halt all"}
+
+
+def _normalize_command(text: str) -> str:
+    return " ".join(_PUNCT_STRIP_RE.sub(" ", text.lower()).split())
+
+
+def _is_shift_key_pressed() -> bool:
+    """Return True if either Shift key is currently held via the active PlatformAdapter."""
+    from jarvis.platform import get_platform_adapter
+
+    return get_platform_adapter().is_shift_pressed()
+
+
+def _matches_control_phrase(norm: str, phrases: set) -> bool:
+    if norm in phrases:
+        return True
+    return any(norm.endswith(f" {p}") for p in phrases)
+
+
+class VoicePipeline:
+    """Orchestrates standby wake-word detection, multi-personality switching, and continuous voice chat."""
+
+    def __init__(
+        self,
+        engine: JarvisEngine,
+        settings: Optional[Settings] = None,
+        stt: Optional[WhisperSTT] = None,
+        tts: Optional[VoiceSynthesizer] = None,
+        vad: Optional[SileroVAD] = None,
+        mic: Optional[MicrophoneStream] = None,
+        player: Optional[InterruptibleAudioPlayer] = None,
+        wake_detector: Optional[WakeWordDetector] = None,
+        speaker_verifier: Optional[SpeakerVerifier] = None,
+        on_state_change: Optional[StateCallback] = None,
+        on_transcript: Optional[TranscriptCallback] = None,
+    ) -> None:
+        self.engine = engine
+        self.settings = settings or engine.settings
+        profile = self.engine.active_personality
+
+        self.stt = stt or WhisperSTT(
+            model_name=self.settings.whisper_model,
+            models_dir=self.settings.whisper_models_dir,
+            n_threads=self.settings.whisper_threads,
+            language=profile.language,
+        )
+        self.tts = tts or VoiceSynthesizer(
+            kokoro_model_path=self.settings.kokoro_model_path,
+            kokoro_voices_path=self.settings.kokoro_voices_path,
+            voice=profile.voice,
+            language=profile.language,
+            speaking_speed=profile.speaking_speed,
+            voice_override=self.settings.kokoro_voice_override,
+            macos_fallback_voice=profile.macos_fallback_voice,
+        )
+        self.vad = vad or SileroVAD(
+            model_path=self.settings.silero_vad_model_path,
+            threshold=self.settings.vad_threshold,
+        )
+        self.mic = mic or MicrophoneStream(
+            sample_rate=self.settings.voice_sample_rate,
+            chunk_samples=self.settings.voice_chunk_samples,
+            device=self.settings.mic_device,
+        )
+        self.player = player or InterruptibleAudioPlayer(
+            output_device=self.settings.output_device,
+        )
+        self.wake_detector = wake_detector or WakeWordDetector(
+            model_dir=self.settings.kws_model_dir,
+            keywords_score=self.settings.kws_keywords_score,
+            keywords_threshold=self.settings.kws_keywords_threshold,
+            num_threads=self.settings.kws_num_threads,
+            cooldown_seconds=self.settings.wake_cooldown_seconds,
+        )
+        self.speaker_verifier = speaker_verifier or SpeakerVerifier(
+            model_path=self.settings.speaker_model_path,
+            profile_path=self.settings.speaker_profile_path,
+            similarity_threshold=self.settings.speaker_similarity_threshold,
+            uncertain_margin=self.settings.speaker_uncertain_margin,
+            overlap_threshold=self.settings.speaker_overlap_threshold,
+            num_threads=self.settings.speaker_num_threads,
+            owner_only_mode=self.settings.owner_only_mode,
+            guest_mode=self.settings.guest_mode,
+            strict_enrolled_only=self.settings.strict_enrolled_only,
+            enable_noise_suppression=self.settings.enable_noise_suppression,
+            enable_echo_cancellation=self.settings.enable_echo_cancellation,
+        )
+
+        # Register TTS with engine capabilities so runtime identity/personality updates propagate
+        self.engine.capabilities.speech_output = self.tts
+
+        self._state = VoiceState.IDLE
+        self._on_state_change = on_state_change
+        self._on_transcript = on_transcript
+        self._stop_requested = False
+        self._muted = False
+        self._turn_interrupted = False
+        self._pending_wake_switch: Optional[WakeWordMatch] = None
+
+    @property
+    def state(self) -> VoiceState:
+        return self._state
+
+    @property
+    def is_muted(self) -> bool:
+        return self._muted
+
+    def set_muted(self, muted: bool) -> None:
+        """Mute or unmute standby/listening microphone processing."""
+        self._muted = muted
+        if muted:
+            self.player.stop()
+            self.mic.flush()
+            self._set_state(VoiceState.MUTED, "Microphone muted")
+        elif self._state == VoiceState.MUTED:
+            self._set_state(VoiceState.STANDBY, "Standby")
+
+    def _set_state(self, state: VoiceState, detail: str = "") -> None:
+        self._state = state
+        if self._on_state_change is not None:
+            try:
+                self._on_state_change(state, detail)
+            except Exception as exc:
+                logger.debug("State callback error: %s", exc)
+
+    def _emit_transcript(self, role: str, text: str) -> None:
+        if self._on_transcript is not None:
+            try:
+                self._on_transcript(role, text)
+            except Exception as exc:
+                logger.debug("Transcript callback error: %s", exc)
+
+    def request_stop(self) -> None:
+        """Stop the voice loop and any active playback."""
+        self._stop_requested = True
+        self.player.stop()
+
+    def interrupt_speaking(self) -> None:
+        """Interrupt the current task or spoken response and return to listening."""
+        logger.info("Interruption requested.")
+        self._turn_interrupted = True
+        self.player.stop()
+
+    async def _watch_shift_interrupt(self) -> None:
+        """Watch for a Shift-key rising edge during THINKING or SPEAKING."""
+        if not self.settings.enable_shift_interrupt:
+            return
+        prev_pressed = _is_shift_key_pressed()
+        while not self._stop_requested and not self._turn_interrupted and not self.player._stop_event.is_set():
+            await asyncio.sleep(0.03)
+            pressed = _is_shift_key_pressed()
+            if pressed and not prev_pressed:
+                if self._state in (VoiceState.THINKING, VoiceState.SPEAKING):
+                    logger.info("Shift key pressed — interrupting current turn.")
+                    self._turn_interrupted = True
+                    self.player.stop()
+                    return
+            prev_pressed = pressed
+
+    def _sync_personality_to_voice(self, profile: Optional[PersonalityProfile] = None) -> PersonalityProfile:
+        resolved = profile or self.engine.active_personality
+        self.tts.configure_voice(
+            voice=resolved.voice,
+            language=resolved.language,
+            speaking_speed=resolved.speaking_speed,
+        )
+        self.tts.macos_fallback_voice = resolved.macos_fallback_voice
+        self.stt.language = "en" if resolved.language.startswith("en") else resolved.language
+        return resolved
+
+    async def warmup(self, load_kws: bool = False) -> None:
+        """Preload Whisper.cpp, TTS, and optionally Sherpa-ONNX KWS."""
+        self._set_state(VoiceState.IDLE, "Loading local speech models...")
+        await asyncio.to_thread(self.stt.load)
+        _ = self.tts.backend_name
+        if load_kws:
+            enabled = self.engine.personalities.list_personalities(include_disabled=False)
+            await asyncio.to_thread(self.wake_detector.load, enabled)
+        logger.info(
+            "Voice pipeline ready (STT=%s, TTS=%s, VAD=%s, KWS=%s).",
+            self.settings.whisper_model,
+            self.tts.backend_name,
+            self.vad.backend_name,
+            self.wake_detector.is_available,
+        )
+
+    async def switch_personality(self, personality_id: str) -> PersonalityProfile:
+        """Safely cancel ongoing speech and switch to the requested personality."""
+        self.player.stop()
+        self._set_state(VoiceState.SWITCHING, f"Switching to {personality_id}...")
+        profile = await self.engine.switch_personality(personality_id)
+        self._sync_personality_to_voice(profile)
+        return profile
+
+    async def _speak_short(self, text: str) -> None:
+        """Speak a short greeting or acknowledgment cleanly."""
+        if not text.strip():
+            return
+        self.player.reset()
+        self._set_state(VoiceState.SPEAKING, "Speaking...")
+        samples, sr = await asyncio.to_thread(self.tts.synthesize, text)
+        trimmed = trim_silence(samples)
+        if trimmed.size > 0:
+            self.speaker_verifier.echo_suppressor.push_playback_reference(trimmed, sr)
+            await self.player.play(trimmed, sr)
+        self.mic.flush()
+        self.vad.reset_states()
+
+    async def _verify_speaker(self, audio: np.ndarray) -> VerificationResult:
+        """Run speaker verification + overlap/echo checks off the event loop."""
+        return await asyncio.to_thread(self.speaker_verifier.verify, audio, self.settings.voice_sample_rate)
+
+    async def capture_utterance(
+        self,
+        inactivity_timeout: Optional[float] = None,
+    ) -> Optional[np.ndarray]:
+        """Listen via VAD until speech starts and ends with configured silence.
+
+        Returns None on inactivity timeout, mute, or stop request.
+        """
+        chunk_ms = (self.settings.voice_chunk_samples / self.settings.voice_sample_rate) * 1000.0
+        pre_speech_len = max(1, int(self.settings.pre_speech_buffer_ms / chunk_ms))
+        silence_chunks_needed = max(1, int(self.settings.silence_duration_ms / chunk_ms))
+        min_speech_chunks = max(1, int(self.settings.min_speech_duration_ms / chunk_ms))
+        max_chunks = max(1, int((self.settings.max_utterance_seconds * 1000.0) / chunk_ms))
+        echo_guard_s = self.settings.post_speech_echo_guard_ms / 1000.0
+
+        pre_buffer: collections.deque = collections.deque(maxlen=pre_speech_len)
+        speech_frames: list[np.ndarray] = []
+        in_speech = False
+        speech_chunk_count = 0
+        silence_chunk_count = 0
+        last_activity = time.monotonic()
+
+        self.vad.reset_states()
+        self.mic.flush()
+        self._set_state(VoiceState.LISTENING, "Listening...")
+
+        while not self._stop_requested and not self._muted:
+            frame = await self.mic.read_frame(timeout=0.25)
+            if frame is None:
+                if (
+                    not in_speech
+                    and inactivity_timeout is not None
+                    and (time.monotonic() - last_activity) >= inactivity_timeout
+                ):
+                    return None
+                continue
+
+            if (time.monotonic() - self.player.last_stopped_at) < echo_guard_s:
+                continue
+
+            is_speech = self.vad.is_speech(frame, threshold=self.settings.vad_threshold)
+
+            if not in_speech:
+                pre_buffer.append(frame)
+                if is_speech:
+                    in_speech = True
+                    speech_frames.extend(pre_buffer)
+                    speech_chunk_count = 1
+                    silence_chunk_count = 0
+                    last_activity = time.monotonic()
+                elif (
+                    inactivity_timeout is not None
+                    and (time.monotonic() - last_activity) >= inactivity_timeout
+                ):
+                    return None
+            else:
+                speech_frames.append(frame)
+                if is_speech:
+                    speech_chunk_count += 1
+                    silence_chunk_count = 0
+                    last_activity = time.monotonic()
+                else:
+                    silence_chunk_count += 1
+
+                if silence_chunk_count >= silence_chunks_needed or len(speech_frames) >= max_chunks:
+                    if speech_chunk_count < min_speech_chunks:
+                        in_speech = False
+                        speech_frames.clear()
+                        pre_buffer.clear()
+                        speech_chunk_count = 0
+                        silence_chunk_count = 0
+                        self.vad.reset_states()
+                        continue
+                    return np.concatenate(speech_frames).astype(np.float32)
+
+        return None
+
+    async def _monitor_interruption(self) -> None:
+        """Watch microphone during playback for intentional user barge-in or wake-word switch."""
+        if not self.settings.allow_interruption:
+            return
+
+        consecutive = 0
+        barge_frames: list[np.ndarray] = []
+        needed = self.settings.interruption_consecutive_frames
+        vad_thresh = self.settings.interruption_vad_threshold
+        rms_thresh = self.settings.interruption_rms_threshold
+        playback_started_at: Optional[float] = None
+
+        while not self._stop_requested and not self.player._stop_event.is_set():
+            frame = await self.mic.read_frame(timeout=0.05)
+            if frame is None:
+                continue
+            if not self.player.is_playing:
+                consecutive = 0
+                barge_frames.clear()
+                playback_started_at = None
+                continue
+            if playback_started_at is None:
+                playback_started_at = time.monotonic()
+            if (time.monotonic() - playback_started_at) < 0.30:
+                continue
+
+            rms = float(np.sqrt(np.mean(frame * frame)))
+            if rms < rms_thresh:
+                consecutive = max(0, consecutive - 1)
+                if consecutive == 0:
+                    barge_frames.clear()
+                continue
+            prob = self.vad.speech_probability(frame)
+            if prob >= vad_thresh:
+                consecutive += 1
+                barge_frames.append(frame)
+                if consecutive >= needed:
+                    # Verify speaker identity before allowing voice barge-in if owner is enrolled
+                    if self.speaker_verifier.is_enrolled and not self.speaker_verifier.guest_mode:
+                        # Ensure at least ~0.35s for reliable speaker embedding
+                        while len(barge_frames) < 12 and self.player.is_playing:
+                            extra = await self.mic.read_frame(timeout=0.05)
+                            if extra is not None:
+                                barge_frames.append(extra)
+                        ver = await self._verify_speaker(np.concatenate(barge_frames).astype(np.float32))
+                        if not ver.authorized:
+                            logger.info("Ignored non-owner barge-in (%s, score=%.2f).", ver.reason, ver.score)
+                            consecutive = 0
+                            barge_frames.clear()
+                            continue
+                    logger.info(
+                        "Verified owner interruption detected (barge-in: vad=%.2f, rms=%.4f).",
+                        prob,
+                        rms,
+                    )
+                    self.player.stop()
+                    return
+            else:
+                consecutive = max(0, consecutive - 1)
+                if consecutive == 0:
+                    barge_frames.clear()
+
+    async def respond_and_speak(self, transcript: str, session_id: str) -> str:
+        """Stream LLM response into sentence-level TTS with continuous flow and interruption."""
+        profile = self._sync_personality_to_voice()
+        self.player.reset()
+        self._turn_interrupted = False
+        self._set_state(VoiceState.THINKING, f"{profile.assistant_name} thinking...")
+
+        reasoning_filter = ReasoningFilter()
+        sentence_chunker = SentenceChunker(min_chars=40)
+        sentence_queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
+        audio_queue: thread_queue.Queue[Optional[Tuple[np.ndarray, int]]] = thread_queue.Queue(
+            maxsize=8
+        )
+        full_visible_reply: list[str] = []
+        interrupted = False
+
+        async def _producer() -> None:
+            try:
+                async for event in self.engine.chat_stream(
+                    user_message=transcript,
+                    session_id=session_id,
+                    on_tool_status=lambda msg: self._set_state(VoiceState.THINKING, msg),
+                ):
+                    if self._stop_requested or self._turn_interrupted or self.player._stop_event.is_set():
+                        break
+                    if event.content:
+                        visible = reasoning_filter.feed(event.content)
+                        if visible:
+                            full_visible_reply.append(visible)
+                            for sentence in sentence_chunker.feed(visible):
+                                await sentence_queue.put(sentence)
+                    if event.done:
+                        tail_visible = reasoning_filter.flush()
+                        if tail_visible:
+                            full_visible_reply.append(tail_visible)
+                            for sentence in sentence_chunker.feed(tail_visible):
+                                await sentence_queue.put(sentence)
+                        rem = sentence_chunker.flush()
+                        if rem:
+                            await sentence_queue.put(rem)
+            finally:
+                await sentence_queue.put(None)
+
+        async def _synthesizer() -> None:
+            first_sentence = True
+            try:
+                while True:
+                    sentence = await sentence_queue.get()
+                    if sentence is None or self._stop_requested or self.player._stop_event.is_set():
+                        break
+
+                    samples, sr = await asyncio.to_thread(self.tts.synthesize, sentence)
+                    trimmed = trim_silence(samples)
+                    if trimmed.size == 0:
+                        continue
+                    self.speaker_verifier.echo_suppressor.push_playback_reference(trimmed, sr)
+
+                    if first_sentence:
+                        self._set_state(VoiceState.SPEAKING, f"{profile.assistant_name} speaking...")
+                        first_sentence = False
+
+                    while not self._stop_requested and not self.player._stop_event.is_set():
+                        try:
+                            audio_queue.put((trimmed, sr), timeout=0.05)
+                            break
+                        except thread_queue.Full:
+                            await asyncio.sleep(0.02)
+            finally:
+                while True:
+                    try:
+                        audio_queue.put(None, timeout=0.05)
+                        break
+                    except thread_queue.Full:
+                        try:
+                            audio_queue.get_nowait()
+                        except thread_queue.Empty:
+                            pass
+
+        async def _consumer() -> None:
+            nonlocal interrupted
+            self.mic.flush()
+            self.vad.reset_states()
+            monitor_task = asyncio.create_task(self._monitor_interruption())
+            try:
+                completed = await self.player.play_stream(audio_queue)
+                if not completed:
+                    interrupted = True
+            finally:
+                if not monitor_task.done():
+                    monitor_task.cancel()
+                    try:
+                        await monitor_task
+                    except asyncio.CancelledError:
+                        pass
+
+        producer_task = asyncio.create_task(_producer())
+        synth_task = asyncio.create_task(_synthesizer())
+        consumer_task = asyncio.create_task(_consumer())
+        shift_task = asyncio.create_task(self._watch_shift_interrupt())
+
+        # Wait for either playback completion or a Shift-key interruption during thinking/speaking
+        done, _ = await asyncio.wait(
+            [consumer_task, shift_task],
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if shift_task in done and self._turn_interrupted:
+            interrupted = True
+            self.player.stop()
+            if not consumer_task.done():
+                consumer_task.cancel()
+        elif not shift_task.done():
+            shift_task.cancel()
+
+        await asyncio.gather(consumer_task, shift_task, return_exceptions=True)
+
+        if interrupted or self._turn_interrupted:
+            interrupted = True
+            if not producer_task.done():
+                producer_task.cancel()
+            if not synth_task.done():
+                synth_task.cancel()
+        await asyncio.gather(producer_task, synth_task, return_exceptions=True)
+        self.mic.flush()
+
+        reply_text = "".join(full_visible_reply).strip()
+        if reply_text:
+            self._emit_transcript(profile.assistant_name, reply_text)
+        return reply_text
+
+    def _detect_inline_personality_switch(
+        self,
+        transcript: str,
+    ) -> Optional[Tuple[PersonalityProfile, str]]:
+        """Check if a spoken transcript starts with or contains a personality wake phrase."""
+        norm = _normalize_command(transcript)
+        if not norm:
+            return None
+
+        # Collect (wake_norm, profile) sorted longest-first so multi-word phrases match first
+        candidates = []
+        for profile in self.engine.personalities.list_personalities(include_disabled=False):
+            for wp in profile.all_wake_phrases():
+                wake_norm = _normalize_command(wp)
+                if wake_norm:
+                    candidates.append((wake_norm, profile))
+        candidates.sort(key=lambda item: len(item[0]), reverse=True)
+
+        # 1. Exact or prefix match (e.g., "Hey Friday, let's begin")
+        for wake_norm, profile in candidates:
+            if norm == wake_norm:
+                return profile, ""
+            if norm.startswith(wake_norm + " "):
+                words_in_wake = len(wake_norm.split())
+                remainder = " ".join(transcript.split()[words_in_wake:]).lstrip(" ,.:;-")
+                return profile, remainder
+
+        # 2. Mid-sentence match for multi-word wake phrases (e.g., "Please wake up Jarvis, ...")
+        padded = f" {norm} "
+        for wake_norm, profile in candidates:
+            if len(wake_norm.split()) >= 2 and f" {wake_norm} " in padded:
+                return profile, transcript.strip()
+
+        return None
+
+    async def _wait_for_wake_word(self) -> Optional[WakeWordMatch]:
+        """Low-CPU standby loop: Sherpa-ONNX KWS primary + VAD-gated short-burst check."""
+        echo_guard_s = self.settings.post_speech_echo_guard_ms / 1000.0
+        chunk_ms = (self.settings.voice_chunk_samples / self.settings.voice_sample_rate) * 1000.0
+        pre_buf: collections.deque = collections.deque(maxlen=max(1, int(300 / chunk_ms)))
+        wake_ring_buf: collections.deque = collections.deque(maxlen=max(1, int(1500 / chunk_ms)))
+        silence_needed = max(1, int(450 / chunk_ms))
+        min_speech_chunks = max(1, int(250 / chunk_ms))
+        max_burst_chunks = max(1, int(3000 / chunk_ms))
+
+        speech_frames: list[np.ndarray] = []
+        in_speech = False
+        speech_count = 0
+        silence_count = 0
+
+        self.wake_detector.reset()
+        self.vad.reset_states()
+        self.mic.flush()
+
+        if self._muted:
+            self._set_state(VoiceState.MUTED, "Microphone muted")
+        else:
+            self._set_state(VoiceState.STANDBY, "Standby (listening for wake phrase)...")
+
+        while not self._stop_requested:
+            if self._muted:
+                if self._state != VoiceState.MUTED:
+                    self._set_state(VoiceState.MUTED, "Microphone muted")
+                await asyncio.sleep(0.1)
+                continue
+
+            if self._state == VoiceState.MUTED:
+                self._set_state(VoiceState.STANDBY, "Standby (listening for wake phrase)...")
+
+            try:
+                frame = await self.mic.read_frame(timeout=0.25)
+            except AudioDeviceError:
+                await self._recover_microphone()
+                continue
+
+            if frame is None:
+                continue
+
+            if self.player.is_playing or (time.monotonic() - self.player.last_stopped_at) < echo_guard_s:
+                continue
+
+            wake_ring_buf.append(frame)
+
+            # 1. Primary: instant streaming Sherpa-ONNX KWS
+            match = self.wake_detector.process_frame(frame, self.settings.voice_sample_rate)
+            if match is not None:
+                speech_frames.clear()
+                if len(wake_ring_buf) >= 10:
+                    wake_audio = np.concatenate(list(wake_ring_buf)).astype(np.float32)
+                    ver = await self._verify_speaker(wake_audio)
+                    if not ver.authorized:
+                        logger.info(
+                            "Rejected unauthorized wake phrase '%s' (%s, score=%.2f).",
+                            match.wake_phrase,
+                            ver.reason,
+                            ver.score,
+                        )
+                        self.wake_detector.reset()
+                        wake_ring_buf.clear()
+                        continue
+                return match
+
+            # 2. Secondary: VAD-gated short speech burst confirmation (runs only after a brief utterance)
+            is_speech = self.vad.is_speech(frame, threshold=self.settings.vad_threshold)
+            if not in_speech:
+                pre_buf.append(frame)
+                if is_speech:
+                    in_speech = True
+                    speech_frames.extend(pre_buf)
+                    speech_count = 1
+                    silence_count = 0
+            else:
+                speech_frames.append(frame)
+                if is_speech:
+                    speech_count += 1
+                    silence_count = 0
+                else:
+                    silence_count += 1
+
+                if silence_count >= silence_needed or len(speech_frames) >= max_burst_chunks:
+                    if speech_count >= min_speech_chunks:
+                        burst = np.concatenate(speech_frames).astype(np.float32)
+                        speech_frames.clear()
+                        in_speech = False
+                        self.vad.reset_states()
+
+                        ver = await self._verify_speaker(burst)
+                        if not ver.authorized:
+                            logger.info(
+                                "Ignored unauthorized standby speech (%s, score=%.2f).",
+                                ver.reason,
+                                ver.score,
+                            )
+                            continue
+
+                        transcript = await asyncio.to_thread(
+                            self.stt.transcribe,
+                            burst,
+                            self.settings.voice_sample_rate,
+                        )
+                        if transcript:
+                            inline = self._detect_inline_personality_switch(transcript)
+                            if inline is not None:
+                                profile, remainder = inline
+                                return WakeWordMatch(
+                                    personality_id=profile.id,
+                                    wake_phrase=profile.wake_phrase,
+                                    keyword=transcript,
+                                    timestamp=time.monotonic(),
+                                    pre_captured_command=remainder,
+                                )
+                    else:
+                        speech_frames.clear()
+                        in_speech = False
+                        self.vad.reset_states()
+
+        return None
+
+    async def _recover_microphone(self) -> None:
+        """Recover microphone stream cleanly after device change or macOS sleep/wake."""
+        self._set_state(VoiceState.ERROR, "Audio device interrupted; attempting recovery...")
+        await self.mic.stop()
+        for attempt in range(1, 6):
+            if self._stop_requested:
+                return
+            await asyncio.sleep(min(5.0, float(attempt)))
+            try:
+                await self.mic.start()
+                self._set_state(VoiceState.STANDBY, "Audio recovered; standby active.")
+                return
+            except AudioDeviceError as exc:
+                logger.warning("Mic recovery attempt %d failed: %s", attempt, exc)
+
+    def _ensure_voice_session_context(self, session) -> None:
+        if "system_context" not in session.metadata:
+            session.metadata["system_context"] = (
+                "Voice mode is active: respond in natural, flowing spoken prose. "
+                "Do not use markdown headings (###), horizontal rules (---), emojis, "
+                "backticks, or bullet symbols."
+            )
+
+    async def run_loop(self, session_id: Optional[str] = None) -> None:
+        """Run Phase 2 continuous voice conversation loop (no wake word required)."""
+        self._stop_requested = False
+        session = await self.engine.sessions.get_or_create_session(session_id)
+        self._ensure_voice_session_context(session)
+
+        try:
+            await self.warmup(load_kws=False)
+            await self.mic.start()
+
+            while not self._stop_requested:
+                audio = await self.capture_utterance()
+                if audio is None or self._stop_requested:
+                    break
+
+                ver = await self._verify_speaker(audio)
+                if not ver.authorized:
+                    logger.info(
+                        "Rejected unauthorized speech (%s, score=%.2f).",
+                        ver.reason,
+                        ver.score,
+                    )
+                    continue
+
+                self._set_state(VoiceState.THINKING, "Transcribing...")
+                transcript = await asyncio.to_thread(
+                    self.stt.transcribe,
+                    audio,
+                    self.settings.voice_sample_rate,
+                )
+                if not transcript:
+                    continue
+
+                self._emit_transcript("You", transcript)
+                await self.respond_and_speak(transcript, session.session_id)
+
+        except AudioDeviceError as exc:
+            self._set_state(VoiceState.ERROR, str(exc))
+            raise
+        except Exception as exc:
+            self._set_state(VoiceState.ERROR, str(exc))
+            raise
+        finally:
+            await self.mic.stop()
+            self.player.stop()
+            if self._state != VoiceState.ERROR:
+                self._set_state(VoiceState.IDLE, "Stopped" if self._stop_requested else "Idle")
+
+    async def run_wake_word_loop(self, session_id: Optional[str] = None) -> None:
+        """Run Phase 3 always-ready standby loop with multi-personality wake-word activation."""
+        self._stop_requested = False
+        session = await self.engine.sessions.get_or_create_session(session_id)
+        self._ensure_voice_session_context(session)
+
+        try:
+            await self.warmup(load_kws=True)
+            await self.mic.start()
+
+            while not self._stop_requested:
+                match = await self._wait_for_wake_word()
+                if match is None or self._stop_requested:
+                    break
+
+                current = self.engine.active_personality
+                if match.personality_id != current.id:
+                    profile = await self.switch_personality(match.personality_id)
+                else:
+                    profile = current
+
+                self._set_state(
+                    VoiceState.ACTIVATED,
+                    f"{profile.assistant_name} activated ({profile.wake_phrase})",
+                )
+
+                if self.settings.play_activation_chime:
+                    chime = generate_activation_chime(is_secondary=(profile.id != "jarvis"))
+                    self.player.reset()
+                    await self.player.play(chime, 24000)
+
+                if match.pre_captured_command:
+                    self._emit_transcript("You", match.pre_captured_command)
+                    await self.respond_and_speak(match.pre_captured_command, session.session_id)
+                    immediate_audio = None
+                else:
+                    # Check briefly (~0.65s) if the user is already speaking an immediate command
+                    immediate_audio = await self.capture_utterance(inactivity_timeout=0.65)
+                    if immediate_audio is None and not self._stop_requested and not self._muted:
+                        if self.settings.speak_wake_greeting:
+                            await self._speak_short(profile.greeting)
+
+                # Continuous follow-up conversation until inactivity timeout or sleep command
+                pending_audio = immediate_audio
+                while not self._stop_requested and not self._muted:
+                    audio = (
+                        pending_audio
+                        if pending_audio is not None
+                        else await self.capture_utterance(
+                            inactivity_timeout=self.settings.standby_timeout_seconds
+                        )
+                    )
+                    pending_audio = None
+
+                    if audio is None:
+                        logger.info("Inactivity timeout reached; returning to standby.")
+                        break
+
+                    ver = await self._verify_speaker(audio)
+                    if not ver.authorized:
+                        logger.info(
+                            "Rejected unverified command/follow-up (%s, score=%.2f).",
+                            ver.reason,
+                            ver.score,
+                        )
+                        if ver.overlap_detected or ver.is_uncertain:
+                            active_p = self.engine.active_personality
+                            await self._speak_short(
+                                f"Sorry {active_p.address_user_as}, could you repeat that clearly?"
+                            )
+                        continue
+
+                    self._set_state(VoiceState.THINKING, "Transcribing...")
+                    transcript = await asyncio.to_thread(
+                        self.stt.transcribe,
+                        audio,
+                        self.settings.voice_sample_rate,
+                    )
+                    if not transcript:
+                        continue
+
+                    self._emit_transcript("You", transcript)
+                    norm = _normalize_command(transcript)
+
+                    if _matches_control_phrase(norm, SLEEP_PHRASES):
+                        active_p = self.engine.active_personality
+                        await self._speak_short(f"Standing by, {active_p.address_user_as}.")
+                        break
+
+                    if norm in EMERGENCY_STOP_PHRASES:
+                        self.engine.tools.emergency_stop.trigger("Voice emergency stop")
+                        self.player.stop()
+                        active_p = self.engine.active_personality
+                        await self._speak_short(f"Emergency stop engaged, {active_p.address_user_as}.")
+                        break
+
+                    if norm in CANCEL_TASK_PHRASES or norm in STOP_SPEAKING_PHRASES:
+                        self.player.stop()
+                        continue
+
+                    # Allow switching personalities mid-conversation by saying e.g. "Hey Friday..."
+                    inline = self._detect_inline_personality_switch(transcript)
+                    if inline is not None:
+                        target_profile, remainder = inline
+                        if target_profile.id != self.engine.active_personality.id:
+                            target_profile = await self.switch_personality(target_profile.id)
+                        if not remainder:
+                            await self._speak_short(target_profile.greeting)
+                            continue
+                        transcript = remainder
+
+                    await self.respond_and_speak(transcript, session.session_id)
+
+        except AudioDeviceError as exc:
+            self._set_state(VoiceState.ERROR, str(exc))
+            raise
+        except Exception as exc:
+            self._set_state(VoiceState.ERROR, str(exc))
+            raise
+        finally:
+            await self.mic.stop()
+            self.player.stop()
+            self.wake_detector.close()
+            if self._state != VoiceState.ERROR:
+                self._set_state(VoiceState.IDLE, "Stopped" if self._stop_requested else "Idle")

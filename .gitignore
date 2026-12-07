@@ -1,0 +1,93 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Environment & credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.kdbx
+credentials.json
+secrets.json
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+*.swp
+*.swo
+
+# Testing & coverage
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+
+# Personal memories, SQLite & vector databases
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+chroma/
+*.chroma
+*.faiss
+*.index
+memory_export*.json
+memory_backup*
+
+# Voice recordings & speaker embeddings
+*.wav
+*.mp3
+*.m4a
+*.ogg
+*.flac
+*.npy
+enrollment_audio/
+speaker_profile.json
+config/speaker_profile.json
+
+# Downloaded AI / speech models
+models/
+*.onnx
+*.bin
+*.gguf
+*.pt
+*.pth
+*.safetensors
+
+# Private user configurations & sensitive logs
+config/music_library.json
+docs/
+logs/
+*.log
+*.jsonl
+audit.jsonl

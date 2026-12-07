@@ -1,0 +1,240 @@
+# J.A.R.V.I.S. / FRIDAY — Local-First Personal AI Assistant
+
+**Completed Phases: 1 (Core Intelligence), Dynamic Identity, 2 (Real-Time Voice), 3 (Multi-Personality & Wake Word), 3.5 (Speaker Verification), 4 (macOS Control & Tools), 5 (Permanent Memory), and Cross-Platform Architecture Readiness.**
+
+J.A.R.V.I.S. is a 100% local-first personal AI assistant built for Apple Silicon (macOS, 16 GB unified memory) using Python 3.12, FastAPI, Ollama (`qwen3:8b` & `nomic-embed-text`), `whisper.cpp`, `Kokoro-82M`, `Silero VAD`, and `Sherpa-ONNX`. There are **zero paid or external API dependencies**.
+
+---
+
+## Architecture Overview
+
+```
+                     ┌──────────────────────────────┐
+                     │   Clients (Terminal CLI /    │
+                     │   HTTP / SSE / Future Voice) │
+                     └──────────────┬───────────────┘
+                                    │
+                     ┌──────────────▼───────────────┐
+                     │     FastAPI Backend          │
+                     │  /health /chat /chat/stream  │
+                     │  /sessions/*  /config        │
+                     └──────────────┬───────────────┘
+                                    │
+                     ┌──────────────▼───────────────┐
+                     │        JarvisEngine          │
+                     │  • System Prompt / Persona   │
+                     │  • Session & Token Windowing │
+                     │  • CapabilityRegistry (Ph2+) │
+                     └──────┬───────────────┬───────┘
+                            │               │
+           ┌────────────────▼───┐       ┌───▼──────────────────────────┐
+           │   OllamaClient     │       │   jarvis/interfaces/         │
+           │  Local REST +      │       │   (Phase 2+ Contracts Only)  │
+           │  NDJSON Streaming  │       │   • VoiceInput / SpeechOutput│
+           └────────┬───────────┘       │   • AutomationTool / Vision  │
+                    │                   │   • MemoryStore / TaskExec   │
+           ┌────────▼───────────┐       └──────────────────────────────┘
+           │  Ollama (Local)    │
+           │  qwen3:8b (Q4_K_M) │
+           └────────────────────┘
+```
+
+### 16 GB Unified Memory Tuning
+- **Model**: `qwen3:8b` (~5.2 GB weights in Q4_K_M quantization).
+- **Context Window (`JARVIS_OLLAMA_NUM_CTX=8192`)**: Balances multi-turn reasoning depth with a compact KV cache so macOS + model + KV cache fit comfortably within 16 GB unified memory without swap thrashing.
+- **Sliding History Budget (`JARVIS_MAX_HISTORY_TOKENS=6000`)**: Preserves the system prompt and recent turns while leaving ~2,000 tokens for prompt framing and generation (`JARVIS_OLLAMA_NUM_PREDICT=1024`).
+- **Keep-Alive (`JARVIS_OLLAMA_KEEP_ALIVE=10m`)**: Keeps the model warm during active conversations and releases memory after 10 minutes of inactivity.
+
+---
+
+## Project Structure
+
+```
+JARVIS/
+├── .env.example              # Configurable environment variables
+├── .gitignore
+├── pytest.ini
+├── requirements.txt
+├── run_cli.py                # Terminal chat launcher
+├── jarvis/
+│   ├── config.py             # Pydantic settings & 16GB-optimized defaults
+│   ├── logging_config.py     # Structured logging
+│   ├── main.py               # FastAPI app & lifespan checks
+│   ├── api/
+│   │   ├── routes.py         # REST & SSE streaming endpoints
+│   │   └── schemas.py        # Request/response models
+│   ├── cli/
+│   │   └── chat.py           # Rich terminal chat interface
+│   ├── core/
+│   │   ├── engine.py         # Core intelligence engine
+│   │   ├── ollama_client.py  # Async local Ollama client (bypasses HTTP proxies)
+│   │   └── session.py        # Session & token-aware context manager
+│   ├── interfaces/           # Abstract protocols for Phase 2+ subsystems
+│   │   ├── base.py
+│   │   └── registry.py
+│   └── personality/
+│       └── __init__.py       # JARVIS persona & dynamic system prompt
+└── tests/
+    ├── test_config.py
+    ├── test_session.py
+    ├── test_api.py
+    └── test_ollama_integration.py
+```
+
+---
+
+## Quick Start
+
+### 1. Prerequisites
+- macOS with Apple Silicon (Python 3.12+)
+- [Ollama](https://ollama.com/) installed and running (`ollama serve`)
+- `qwen3:8b` pulled locally (`ollama pull qwen3:8b`)
+- **macOS Permissions** (in **System Settings > Privacy & Security** for your Terminal/IDE):
+  - **Microphone**: required for `--voice` and `--standby`
+  - **Accessibility & Automation**: required for window management, shortcuts, and AppleScript app control
+  - **Screen Recording**: required for `capture_screenshot`
+
+### 2. Environment Setup
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+# Optional for isolated Playwright Chromium if Google Chrome is not installed:
+playwright install chromium
+```
+
+### 3. Run Text or Voice Mode
+Text mode (streaming):
+```bash
+python run_cli.py
+```
+
+Real-time local voice mode (Silero VAD + Whisper.cpp Metal + Qwen3:8b + Kokoro-82M):
+```bash
+python run_cli.py --voice
+```
+*(You can also type `/voice` inside text mode to switch into voice mode in the same session.)*
+
+Always-ready multi-personality standby mode (Sherpa-ONNX KWS listening for `"Hey Jarvis"` / `"Hey Friday"`):
+```bash
+python run_cli.py --standby
+```
+
+### 4. Multi-Personality Configuration (`config/personalities.json`)
+Personalities are stored in `config/personalities.json` with two defaults (**J.A.R.V.I.S.** with `bm_george` / electric blue `#00B4FF`, and **FRIDAY** with `af_heart` / amber orange `#FF9500`). Both share the single `qwen3:8b` model and conversation context. You can add, edit, disable, or remove personalities via `config/personalities.json` or the `/personalities` API endpoints without modifying source code.
+
+### 5. macOS Background Operation (LaunchAgent)
+Install and manage the optional user-level LaunchAgent (`~/Library/LaunchAgents/com.jarvis.assistant.plist`):
+```bash
+python run_cli.py service install    # Install & enable launch at login
+python run_cli.py service start      # Start background standby + API server
+python run_cli.py service status     # Check LaunchAgent & daemon status
+python run_cli.py service mute       # Mute standby microphone
+python run_cli.py service unmute     # Unmute standby microphone
+python run_cli.py service restart    # Restart background service
+python run_cli.py service stop       # Stop background service
+python run_cli.py service uninstall  # Unload and remove LaunchAgent
+```
+
+### 6. Phase 4: Native macOS Control & Tool Registry
+Both **J.A.R.V.I.S.** and **FRIDAY** share a schema-validated `ToolRegistry` wired into Ollama's native function calling (`qwen3:8b`):
+- **macOS Automation** (`jarvis/tools/macos.py`): `manage_application`, `open_item`, `system_audio_display`, `get_system_info`, `media_control`, `window_shortcut`, `power_action`, `capture_screenshot`
+- **File Management** (`jarvis/tools/files.py`): `search_files`, `read_file_content`, `manage_file` (uses Trash via `send2trash`), `organize_downloads`
+- **Browser Automation** (`jarvis/tools/browser.py`): `web_search`, `browser_action` (isolated Playwright profile in `data/browser_profile/`)
+- **Developer Tools** (`jarvis/tools/developer.py`): `open_vscode`, `git_status`, `run_dev_command`, `manage_dev_server`
+- **Security & Approvals** (`jarvis/tools/security.py`): `SAFE`, `CONFIRMATION_REQUIRED` (single-use argument-bound approvals), and `BLOCKED` risk levels, global emergency stop (`"Emergency stop"` / `POST /tools/emergency-stop`), path sandboxing, and redacted local audit logs (`logs/audit.jsonl`).
+
+**Supported Voice Control Commands:**
+- Wake phrases: `"Hey Jarvis"`, `"Okay Jarvis"`, `"Wake up Jarvis"`, `"Hey Friday"`, `"Okay Friday"`, `"Wake up Friday"`
+- Standby & interruption: `"Go to sleep"`, `"Stop listening"`, `"Goodbye"`, `"Stop speaking"`, `"Cancel task"`, `"Emergency stop"`
+- Approvals: `"Approve"` / `"Yes"` or `"Cancel"` / `"No"` when prompted for a `CONFIRMATION_REQUIRED` action.
+
+**Troubleshooting:**
+- *Audio `err='-50'`*: Ensure your input/output devices are connected before launching; `MicrophoneStream` and `InterruptibleAudioPlayer` automatically match each device's native sample rate.
+- *AppleScript / Screenshot errors*: Grant Accessibility, Automation, and Screen Recording permissions to your terminal app in **System Settings > Privacy & Security**.
+
+### 7. Phase 3.5: Speaker Verification & Voice Security
+Enroll your personal voiceprint (shared across both **J.A.R.V.I.S.** and **FRIDAY**) so nearby conversations, TV audio, and unauthorized speakers are rejected before reaching Whisper, Qwen3:8b, or tools:
+```bash
+python run_cli.py voice enroll     # Guided 4-sample enrollment -> data/speaker_profile.json
+python run_cli.py voice test       # Verify live microphone match & similarity score
+python run_cli.py voice status     # Check enrollment & threshold status
+python run_cli.py voice re-enroll  # Replace existing owner voiceprint
+python run_cli.py voice delete     # Remove stored owner voiceprint
+```
+- **Owner-only mode** is enabled by default (`JARVIS_OWNER_ONLY_MODE=true`, `JARVIS_GUEST_MODE=false`).
+- Adjust sensitivity via `JARVIS_SPEAKER_SIMILARITY_THRESHOLD` (default `0.52`) and `JARVIS_SPEAKER_UNCERTAIN_MARGIN` (`0.05`).
+- Raw enrollment audio is **not** saved unless `--save-raw` is explicitly passed.
+
+### 8. Phase 5: Permanent Memory & Personal Intelligence
+Pull the local embedding model (not a conversational LLM):
+```bash
+ollama pull nomic-embed-text
+```
+- **Storage** (`jarvis/memory/store.py`): `data/memory.db` (SQLite WAL, `0o600` permissions) storing structured memories, L2-normalized vector embeddings, projects, verified tool tasks, and conversation summaries—shared across **J.A.R.V.I.S.** and **FRIDAY**.
+- **Security & Trust** (`jarvis/memory/security.py`): Only trusted text and verified owner speech can create memories; secrets/passwords and permission-override poisoning attempts are rejected, and retrieved memories are framed as untrusted context data.
+- **Supported Natural Commands**: *"Remember that..."*, *"What do you know about me?"*, *"What were we working on yesterday?"*, *"Update my preference..."*, *"Show my saved projects"*, *"Forget everything about..."*, *"Disable memory"*, *"Delete all memories"*.
+- **API Endpoints**: `GET /memory`, `GET /memory/stats`, `GET /memory/search`, `POST /memory`, `PATCH /memory/{id}`, `DELETE /memory/{id}`, `POST /memory/export`, `POST /memory/backup`, `POST /memory/restore`, `POST /memory/enable`, `POST /memory/disable`, `GET /memory/projects`, `GET /memory/tasks`.
+
+### 9. Cross-Platform Architecture Readiness
+- **Platform Adapters & Hardware Detection** (`jarvis/platform/`): Isolates macOS-specific automation behind `PlatformAdapter`, provides `detect_hardware_profile()` (`GET /system/hardware`), and separates code, model assets, config, and private user data via `resolve_app_paths()` (supporting `JARVIS_DATA_DIR`, `JARVIS_MODELS_DIR`, `JARVIS_CONFIG_DIR`, `JARVIS_LOGS_DIR` for future Tauri packaging).
+- **Redistribution & Privacy**: See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). Personal memories, voice embeddings, credentials, and logs are excluded from builds via `.gitignore`.
+
+Or connect the text CLI to a running FastAPI server:
+```bash
+uvicorn jarvis.main:app --host 127.0.0.1 --port 8000
+# In another terminal:
+python run_cli.py --server http://127.0.0.1:8000
+```
+
+### 4. Dynamic Assistant Identity (`config/identity.json`)
+The assistant's identity is centralized in `config/identity.json` (defaulting to `J.A.R.V.I.S.`) and can be customized at runtime without editing source code or renaming packages:
+
+```json
+{
+  "assistant_name": "FRIDAY",
+  "creator": "Akash",
+  "address_user_as": "Sir",
+  "personality": "Professional and witty",
+  "voice": "British male",
+  "language": "en",
+  "speaking_speed": 1.0,
+  "wake_word": "Hey FRIDAY"
+}
+```
+
+Changes to `config/identity.json` are picked up automatically on the next turn, or via API (`GET /identity`, `PUT /identity`, `PATCH /identity`, `POST /identity/reload`) and CLI (`/identity`), while preserving all active sessions, memories, and capabilities.
+
+### 5. API Endpoints
+- `GET /health` — Server, current identity, Ollama connectivity, and model availability check
+- `GET /config` — Active model and memory parameters
+- `GET /identity` — Current assistant identity configuration
+- `PUT /identity` / `PATCH /identity` — Update and persist assistant identity at runtime
+- `POST /identity/reload` — Reload identity configuration from disk
+- `POST /chat` — Non-streaming chat completion
+- `POST /chat/stream` — Server-Sent Events (`text/event-stream`) streaming chat
+- `POST /sessions` — Create a session
+- `GET /sessions` — List active sessions
+- `GET /sessions/{session_id}` — Inspect session history
+- `POST /sessions/{session_id}/clear` — Clear session messages
+- `DELETE /sessions/{session_id}` — Delete a session
+
+### 5. Run Automated Tests
+```bash
+pytest -v
+```
+To run only unit/API tests without hitting the live Ollama daemon:
+```bash
+pytest -v -m "not integration"
+```
+
+---
+
+## Future Phases (Architecture Ready)
+`jarvis/interfaces/` defines runtime-checkable `Protocol` contracts and `CapabilityRegistry` for:
+- **Voice Recognition (`VoiceInput`)**: Local STT via `mlx-whisper` or `whisper.cpp`
+- **Speech Synthesis (`SpeechOutput`)**: Local TTS via Kokoro, Piper, or macOS `say`
+- **macOS Automation (`AutomationTool`)**: AppleScript, Shortcuts, and Accessibility actions
+- **Computer Vision (`VisionProvider`)**: Local screen/camera understanding via local VLMs
+- **Persistent Memory (`MemoryStore`)**: Local SQLite + vector store for long-term recall
+- **Autonomous Task Execution (`TaskExecutor`)**: Multi-step planning and safe local execution
