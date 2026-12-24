@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import platform
-from typing import Protocol, runtime_checkable
+from typing import Any, Dict, List, Optional, Protocol, Tuple, runtime_checkable
 
 
 @runtime_checkable
@@ -20,9 +20,25 @@ class PlatformAdapter(Protocol):
         """Return True if native OS automation is implemented on this platform."""
         ...
 
+    def check_vision_permissions(self) -> Dict[str, bool]:
+        """Return local OS permission status for screen_recording, camera, and accessibility."""
+        ...
+
+    def get_displays(self) -> List[Dict[str, Any]]:
+        """Return connected display descriptors with bounds and Retina scale factor."""
+        ...
+
+    def get_foreground_window(self) -> Optional[Dict[str, Any]]:
+        """Return metadata for the active foreground window."""
+        ...
+
+    def list_windows(self) -> List[Dict[str, Any]]:
+        """Return visible on-screen windows."""
+        ...
+
 
 class MacOSPlatformAdapter:
-    """macOS implementation backed by Quartz and AppleScript/osascript."""
+    """macOS implementation backed by Quartz, Vision, AVFoundation, and AppleScript."""
 
     os_name = "Darwin"
 
@@ -38,6 +54,136 @@ class MacOSPlatformAdapter:
     def supports_native_automation(self) -> bool:
         return True
 
+    def check_vision_permissions(self) -> Dict[str, bool]:
+        perms = {"screen_recording": False, "camera": False, "accessibility": False}
+        try:
+            import Quartz
+
+            if hasattr(Quartz, "CGPreflightScreenCaptureAccess"):
+                perms["screen_recording"] = bool(Quartz.CGPreflightScreenCaptureAccess())
+        except Exception:
+            pass
+        try:
+            import AVFoundation
+
+            # AVAuthorizationStatusAuthorized == 3
+            status = AVFoundation.AVCaptureDevice.authorizationStatusForMediaType_(
+                AVFoundation.AVMediaTypeVideo
+            )
+            perms["camera"] = int(status) == 3
+        except Exception:
+            pass
+        try:
+            import Quartz
+
+            if hasattr(Quartz, "AXIsProcessTrusted"):
+                perms["accessibility"] = bool(Quartz.AXIsProcessTrusted())
+        except Exception:
+            pass
+        return perms
+
+    def get_displays(self) -> List[Dict[str, Any]]:
+        displays: List[Dict[str, Any]] = []
+        try:
+            import Quartz
+
+            err, ids, count = Quartz.CGGetActiveDisplayList(16, None, None)
+            if err == 0 and ids:
+                main_id = Quartz.CGMainDisplayID()
+                for did in ids[:count]:
+                    bounds = Quartz.CGDisplayBounds(did)
+                    mode = Quartz.CGDisplayCopyDisplayMode(did)
+                    pixel_w = Quartz.CGDisplayModeGetPixelWidth(mode) if mode else int(bounds.size.width)
+                    scale = round(pixel_w / max(1.0, float(bounds.size.width)), 2)
+                    displays.append(
+                        {
+                            "display_id": int(did),
+                            "x": float(bounds.origin.x),
+                            "y": float(bounds.origin.y),
+                            "width": float(bounds.size.width),
+                            "height": float(bounds.size.height),
+                            "scale_factor": max(1.0, scale),
+                            "is_main": int(did) == int(main_id),
+                        }
+                    )
+        except Exception:
+            pass
+        return displays
+
+    def get_foreground_window(self) -> Optional[Dict[str, Any]]:
+        try:
+            from AppKit import NSWorkspace
+
+            active = NSWorkspace.sharedWorkspace().frontmostApplication()
+            if not active:
+                return None
+            pid = int(active.processIdentifier())
+            app_name = str(active.localizedName() or "")
+            bundle_id = str(active.bundleIdentifier() or "")
+            for win in self.list_windows():
+                if win.get("owner_pid") == pid:
+                    return win
+            return {
+                "window_id": 0,
+                "owner_pid": pid,
+                "app_name": app_name,
+                "bundle_id": bundle_id,
+                "window_title": "",
+                "x": 0.0,
+                "y": 0.0,
+                "width": 0.0,
+                "height": 0.0,
+            }
+        except Exception:
+            return None
+
+    def list_windows(self) -> List[Dict[str, Any]]:
+        windows: List[Dict[str, Any]] = []
+        try:
+            import Quartz
+
+            opts = (
+                Quartz.kCGWindowListOptionOnScreenOnly
+                | Quartz.kCGWindowListExcludeDesktopElements
+            )
+            info_list = Quartz.CGWindowListCopyWindowInfo(opts, Quartz.kCGNullWindowID) or []
+            for w in info_list:
+                if int(w.get("kCGWindowLayer", 0)) != 0:
+                    continue
+                b = w.get("kCGWindowBounds") or {}
+                width = float(b.get("Width", 0.0))
+                height = float(b.get("Height", 0.0))
+                if width < 50 or height < 50:
+                    continue
+                windows.append(
+                    {
+                        "window_id": int(w.get("kCGWindowNumber", 0)),
+                        "owner_pid": int(w.get("kCGWindowOwnerPID", 0)),
+                        "app_name": str(w.get("kCGWindowOwnerName", "")),
+                        "bundle_id": "",
+                        "window_title": str(w.get("kCGWindowName", "")),
+                        "x": float(b.get("X", 0.0)),
+                        "y": float(b.get("Y", 0.0)),
+                        "width": width,
+                        "height": height,
+                    }
+                )
+        except Exception:
+            pass
+        return windows
+
+    @staticmethod
+    def image_to_screen_coords(
+        norm_x: float,
+        norm_y: float,
+        capture_bounds: Tuple[float, float, float, float],
+    ) -> Tuple[float, float]:
+        """Convert normalized [0..1] image coordinates into logical macOS screen points."""
+        bx, by, bw, bh = capture_bounds
+        sx = bx + max(0.0, min(1.0, norm_x)) * bw
+        sy = by + max(0.0, min(1.0, norm_y)) * bh
+        return (round(sx, 1), round(sy, 1))
+
 
 class FuturePlatformAdapter:
     """Placeholder adapter for future Windows/Linux implementations."""
@@ -50,6 +196,18 @@ class FuturePlatformAdapter:
 
     def supports_native_automation(self) -> bool:
         return False
+
+    def check_vision_permissions(self) -> Dict[str, bool]:
+        return {"screen_recording": False, "camera": False, "accessibility": False}
+
+    def get_displays(self) -> List[Dict[str, Any]]:
+        return []
+
+    def get_foreground_window(self) -> Optional[Dict[str, Any]]:
+        return None
+
+    def list_windows(self) -> List[Dict[str, Any]]:
+        return []
 
 
 def get_platform_adapter() -> PlatformAdapter:

@@ -1,6 +1,6 @@
 # J.A.R.V.I.S. / FRIDAY — Local-First Personal AI Assistant
 
-**Completed Phases: 1 (Core Intelligence), Dynamic Identity, 2 (Real-Time Voice), 3 (Multi-Personality & Wake Word), 3.5 (Speaker Verification), 4 (macOS Control & Tools), 5 (Permanent Memory), Cross-Platform Architecture Readiness, and 6 (Autonomous Agent Intelligence & Multi-Step Execution).**
+**Completed Phases: 1 (Core Intelligence), Dynamic Identity, 2 (Real-Time Voice), 3 (Multi-Personality & Wake Word), 3.5 (Speaker Verification), 4 (macOS Control & Tools), 5 (Permanent Memory), Cross-Platform Architecture Readiness, 6 (Autonomous Agent Intelligence), and 7 (Computer Vision, Screen Awareness & Visual Intelligence).**
 
 J.A.R.V.I.S. is a 100% local-first personal AI assistant built for Apple Silicon (macOS, 16 GB unified memory) using Python 3.12, FastAPI, Ollama (`qwen3:8b` & `nomic-embed-text`), `whisper.cpp`, `Kokoro-82M`, `Silero VAD`, and `Sherpa-ONNX`. There are **zero paid or external API dependencies**.
 
@@ -227,14 +227,25 @@ Changes to `config/identity.json` are picked up automatically on the next turn, 
 
 ### 5. Run Automated Tests
 ```bash
+pip install -r requirements.txt
+ollama pull qwen3:8b
+ollama pull nomic-embed-text
+ollama pull qwen3-vl:4b
 pytest -v
 ```
-Full regression suite verified across Phases 1–6 (including live `qwen3:8b` integration and voice standby UX): **63 passed**.
+Full regression suite verified across Phases 1–7.5 (including live `qwen3:8b`, `qwen3-vl:4b`, and voice/camera UX): **76 passed**.
 
 To run only unit/API tests without hitting the live Ollama daemon:
 ```bash
 pytest -v -m "not integration"
 ```
+
+### 6. Phase 7 & 7.5: Computer Vision, Screen Awareness & Seamless Mode Switching
+- **Visual Intelligence Engine (`jarvis/vision/engine.py`)**: Routes between native Apple Vision OCR (`VNRecognizeTextRequest`), lightweight CV metrics, and local `qwen3-vl:4b` via Ollama (`vision_keep_alive="2m"`, `unload_model()` lifecycle for 16 GB unified memory), framing all visual text/screenshots as untrusted data.
+- **Screen Awareness (`jarvis/vision/screen.py`)**: Active-window, selected-window, full-display, and region capture with Retina/multi-display coordinate conversion (`MacOSPlatformAdapter`), bounded observation sessions, lightweight L1 frame-diff change detection, and automatic exclusion of password managers/private browsing windows.
+- **Camera, Persistent Captures & Gesture Control (`jarvis/vision/camera.py`, `jarvis/vision/gesture.py`)**: Disabled by default (`camera_enabled=False`, `gesture_enabled=False`, `gesture_cursor_enabled=False`), immediate hardware release on stop, `camera_control` (`start`, `stop`, `status`, `capture` saving to `~/Desktop/JARVIS_photo_*.jpg`), no facial identity recognition, and Apple Vision hand-pose detection (`open_palm`, `closed_fist`, `index_finger`, `pinch`, `two_fingers`) with confidence thresholds, stabilization frames, and cooldowns.
+- **Seamless Mode Switching & Bluetooth Recovery (`jarvis/cli/chat.py`, `jarvis/voice/pipeline.py`)**: Switch between text chat, wake-word standby (`"Hey Jarvis"` / `"Hey Friday"`), and hands-free mode via slash commands (`/voice`, `/standby`, `/hands-free`) or natural language (`"Switch to voice mode"`, `"Switch to hands-free mode"`, `"Switch to text chat"` / `"Exit voice mode"`), with automatic microphone recovery on Bluetooth HFP stalls.
+- **Visual Agents, Memory, Voice & API**: `observe_screen`, `analyze_image_file`, `camera_control`, `camera_observe`, `visual_click_target` (stale-observation & app-change rejection + `CONFIRMATION_REQUIRED`), `remember_visual_observation` (explicit authorization required), owner-verified voice commands, CLI `/see`, `/vision`, `/camera`, `/gesture`, and `/vision/*` + `/vision/events` SSE endpoints.
 
 ---
 

@@ -41,6 +41,8 @@ from jarvis.tools import (
     create_default_tool_registry,
 )
 from jarvis.tools.memory_tools import register_memory_tools
+from jarvis.tools.vision_tools import register_vision_tools
+from jarvis.vision import CameraManager, GestureController, VisionEngine
 
 logger = logging.getLogger("jarvis.engine")
 
@@ -125,6 +127,25 @@ class JarvisEngine:
         self.capabilities.memory_store = self.memory
         self.tools = tool_registry or create_default_tool_registry()
         register_memory_tools(self.tools, self.memory)
+        self.vision = VisionEngine(
+            settings=settings,
+            ollama=self.ollama,
+            memory=self.memory,
+        )
+        self.camera = CameraManager(
+            default_device_index=settings.camera_device_index,
+            enabled=settings.camera_enabled,
+        )
+        self.gesture = GestureController(
+            enabled=settings.gesture_enabled,
+            cursor_enabled=settings.gesture_cursor_enabled,
+            confidence_threshold=settings.gesture_confidence_threshold,
+            stabilization_frames=settings.gesture_stabilization_frames,
+            cooldown_seconds=settings.gesture_cooldown_seconds,
+        )
+        self.capabilities.vision = self.vision
+        register_vision_tools(self.tools, vision=self.vision, camera=self.camera)
+        self.tools.emergency_stop.register_stop_callback(self._on_visual_emergency_stop)
         self.agent = agent_orchestrator or AgentOrchestrator(
             ollama=self.ollama,
             tools=self.tools,
@@ -235,8 +256,17 @@ class JarvisEngine:
             )
         return status
 
+    def _on_visual_emergency_stop(self) -> None:
+        """Immediately halt screen observation, camera capture, and gesture control on emergency stop."""
+        self.vision.screen.stop_session()
+        self.camera.stop()
+        self.gesture.set_enabled(False, cursor_enabled=False)
+
     async def shutdown(self) -> None:
         """Gracefully release engine resources."""
+        self.vision.screen.stop_session()
+        self.camera.stop()
+        self.gesture.set_enabled(False, cursor_enabled=False)
         await self.ollama.close()
 
     def _build_system_prompt(

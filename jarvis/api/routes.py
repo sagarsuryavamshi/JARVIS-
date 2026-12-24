@@ -978,3 +978,183 @@ async def delete_session(
             detail=f"Session '{session_id}' not found.",
         )
     return {"session_id": session_id, "deleted": True}
+
+
+# ---- Phase 7: Computer Vision, Screen Awareness, Camera & Gesture APIs ----
+
+
+@router.get("/vision/status", tags=["vision"])
+async def vision_status(engine: JarvisEngine = Depends(get_engine)) -> dict:
+    """Inspect vision permissions, active screen/camera/gesture sessions, and model config."""
+    from jarvis.platform import get_platform_adapter
+
+    adapter = get_platform_adapter()
+    return {
+        "vision_model": engine.settings.vision_model,
+        "permissions": adapter.check_vision_permissions(),
+        "displays": adapter.get_displays(),
+        "screen_session": engine.vision.screen.session_status(),
+        "camera": engine.camera.status(),
+        "gesture": engine.gesture.status(),
+    }
+
+
+@router.post("/vision/screen/start", tags=["vision"])
+async def start_screen_session(
+    mode: str = "active_window",
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    from jarvis.vision.models import CaptureMode
+
+    try:
+        cm = CaptureMode(mode.lower())
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return engine.vision.screen.start_session(cm)
+
+
+@router.post("/vision/screen/stop", tags=["vision"])
+async def stop_screen_session(engine: JarvisEngine = Depends(get_engine)) -> dict:
+    return engine.vision.screen.stop_session()
+
+
+@router.post("/vision/screen/observe", tags=["vision"])
+async def observe_screen_endpoint(
+    prompt: str = "What is on my screen?",
+    mode: str = "active_window",
+    remember: bool = False,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    from jarvis.vision.models import CaptureMode
+
+    try:
+        cm = CaptureMode(mode.lower())
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    obs = await engine.vision.observe_screen(prompt=prompt, mode=cm)
+    memory_id = None
+    if remember and obs.route_used != "unavailable":
+        entry = await engine.vision.remember_observation(
+            obs,
+            authorized=True,
+            personality_id=engine.active_personality.id,
+        )
+        memory_id = entry.id if entry else None
+    payload = obs.model_dump()
+    payload["memory_id"] = memory_id
+    return payload
+
+
+@router.get("/vision/camera/list", tags=["vision"])
+async def list_cameras(engine: JarvisEngine = Depends(get_engine)) -> dict:
+    return {"cameras": engine.camera.list_cameras(), "active": engine.camera.is_active}
+
+
+@router.post("/vision/camera/start", tags=["vision"])
+async def start_camera(
+    device_index: Optional[int] = None,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    try:
+        return engine.camera.start(device_index)
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.post("/vision/camera/stop", tags=["vision"])
+async def stop_camera(engine: JarvisEngine = Depends(get_engine)) -> dict:
+    return engine.camera.stop()
+
+
+@router.post("/vision/camera/observe", tags=["vision"])
+async def observe_camera(
+    prompt: str = "Describe what is visible in front of the camera.",
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    if not engine.camera.is_active:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Camera is turned off.")
+    frame_path = await engine.camera.capture_frame()
+    try:
+        obs = await engine.vision.analyze_image(frame_path, prompt=prompt)
+    finally:
+        from pathlib import Path as _Path
+
+        try:
+            _Path(frame_path).unlink(missing_ok=True)
+        except OSError:
+            pass
+    return obs.model_dump()
+
+
+@router.post("/vision/gesture/config", tags=["vision"])
+async def configure_gesture(
+    enabled: bool,
+    cursor_enabled: Optional[bool] = None,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    return engine.gesture.set_enabled(enabled, cursor_enabled=cursor_enabled)
+
+
+@router.get("/vision/memories", tags=["vision"])
+async def list_visual_memories(
+    limit: int = 20,
+    engine: JarvisEngine = Depends(get_engine),
+) -> List[dict]:
+    entries = await engine.vision.list_visual_memories(limit=limit)
+    return [
+        {
+            "id": e.id,
+            "content": e.content,
+            "confidence": e.confidence,
+            "metadata": e.metadata,
+            "created_at": e.created_at,
+        }
+        for e in entries
+    ]
+
+
+@router.delete("/vision/memories/{memory_id}", tags=["vision"])
+async def delete_visual_memory(
+    memory_id: str,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    deleted = await engine.vision.delete_visual_memory(memory_id)
+    if not deleted:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Visual memory not found.")
+    return {"deleted": True, "memory_id": memory_id}
+
+
+@router.post("/vision/model/unload", tags=["vision"])
+async def unload_vision_model(engine: JarvisEngine = Depends(get_engine)) -> dict:
+    unloaded = await engine.vision.unload_vision_model()
+    return {"unloaded": unloaded, "model": engine.settings.vision_model}
+
+
+@router.get("/vision/events", tags=["vision"])
+async def stream_vision_events(engine: JarvisEngine = Depends(get_engine)) -> StreamingResponse:
+    """SSE stream of real-time visual observations, sessions, and gesture events for Tauri UI."""
+    q: asyncio.Queue = asyncio.Queue(maxsize=100)
+
+    def _on_ev(ev) -> None:
+        try:
+            q.put_nowait(ev)
+        except asyncio.QueueFull:
+            pass
+
+    engine.vision.add_listener(_on_ev)
+
+    async def _gen():
+        try:
+            yield f"data: {json.dumps({'event_type': 'connected', 'source': 'vision'})}\n\n"
+            while True:
+                try:
+                    ev = await asyncio.wait_for(q.get(), timeout=15.0)
+                    yield f"data: {ev.model_dump_json()}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            engine.vision.remove_listener(_on_ev)
+
+    return StreamingResponse(_gen(), media_type="text/event-stream")

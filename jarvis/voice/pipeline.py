@@ -49,6 +49,64 @@ RESUME_TASK_PHRASES = {"resume task", "resume the task", "continue task"}
 TASK_STATUS_PHRASES = {"what are you doing", "show task progress", "task progress", "task status"}
 HANDS_FREE_ON_PHRASES = {"hands free mode", "enable hands free", "stay awake", "no wake word"}
 HANDS_FREE_OFF_PHRASES = {"require wake word", "disable hands free", "wake word mode"}
+SCREEN_VISION_PHRASES = {
+    "whats on my screen",
+    "what is on my screen",
+    "explain this error",
+    "explain the diagram",
+    "displayed on the screen",
+    "on the screen",
+    "read this page",
+    "analyze this design",
+    "what should i click next",
+}
+CAMERA_ON_PHRASES = {
+    "look through my camera",
+    "look through the camera",
+    "turn on the camera",
+    "turn on camera",
+    "enable the camera",
+    "enable camera",
+    "open the camera",
+    "open camera",
+    "start the camera",
+    "start camera",
+}
+CAMERA_OFF_PHRASES = {
+    "turn off the camera",
+    "turn off camera",
+    "disable the camera",
+    "disable camera",
+    "disable camera mode",
+    "disable the camera mode",
+    "stop the camera",
+    "stop camera",
+    "close the camera",
+    "close camera",
+    "off the camera",
+}
+CAMERA_QUERY_PHRASES = {
+    "what am i holding",
+    "read this document",
+    "what do you see",
+    "what can you see",
+    "what are you seeing",
+    "describe what you see",
+    "analyze what you are seeing",
+    "through the camera",
+    "in front of the camera",
+}
+GESTURE_ON_PHRASES = {"enable gesture control", "turn on gesture control"}
+GESTURE_OFF_PHRASES = {"disable gesture control", "turn off gesture control"}
+EXIT_VOICE_PHRASES = {
+    "switch to text chat",
+    "text chat mode",
+    "text chart mode",
+    "back to terminal",
+    "return to chat",
+    "return to text",
+    "exit voice mode",
+}
 EMERGENCY_STOP_PHRASES = {"emergency stop", "abort everything", "halt all"}
 
 
@@ -387,7 +445,12 @@ class VoicePipeline:
         while not self._stop_requested and not self.player._stop_event.is_set():
             frame = await self.mic.read_frame(timeout=0.05)
             if frame is None:
+                empty_frame_timeouts += 1
+                if empty_frame_timeouts >= 20:  # ~5s with zero audio frames (e.g. Bluetooth HFP stall)
+                    empty_frame_timeouts = 0
+                    await self._recover_microphone()
                 continue
+            empty_frame_timeouts = 0
             if not self.player.is_playing:
                 consecutive = 0
                 barge_frames.clear()
@@ -612,6 +675,7 @@ class VoicePipeline:
         in_speech = False
         speech_count = 0
         silence_count = 0
+        empty_frame_timeouts = 0
 
         self.wake_detector.reset()
         self.vad.reset_states()
@@ -639,7 +703,12 @@ class VoicePipeline:
                 continue
 
             if frame is None:
+                empty_frame_timeouts += 1
+                if empty_frame_timeouts >= 20:  # ~5s with zero audio frames (e.g. Bluetooth HFP stall)
+                    empty_frame_timeouts = 0
+                    await self._recover_microphone()
                 continue
+            empty_frame_timeouts = 0
 
             if self.player.is_playing or (time.monotonic() - self.player.last_stopped_at) < echo_guard_s:
                 continue
@@ -781,6 +850,12 @@ class VoicePipeline:
                     continue
 
                 self._emit_transcript("You", transcript)
+                norm = _normalize_command(transcript)
+                if any(p in norm for p in EXIT_VOICE_PHRASES):
+                    addr = self.engine.active_personality.address_user_as
+                    await self._speak_short(f"Returning to text chat, {addr}.")
+                    self.request_stop()
+                    break
                 await self.respond_and_speak(transcript, session.session_id)
 
         except AudioDeviceError as exc:
@@ -891,6 +966,13 @@ class VoicePipeline:
                         await self._speak_short(f"Standing by, {active_p.address_user_as}.")
                         break
 
+                    if any(p in norm for p in EXIT_VOICE_PHRASES):
+                        self.set_hands_free(False)
+                        addr = self.engine.active_personality.address_user_as
+                        await self._speak_short(f"Returning to text chat, {addr}.")
+                        self.request_stop()
+                        break
+
                     if _matches_control_phrase(norm, HANDS_FREE_ON_PHRASES):
                         self.set_hands_free(True)
                         addr = self.engine.active_personality.address_user_as
@@ -901,6 +983,83 @@ class VoicePipeline:
                         self.set_hands_free(False)
                         addr = self.engine.active_personality.address_user_as
                         await self._speak_short(f"Wake-word mode enabled, {addr}.")
+                        continue
+
+                    if any(p in norm for p in CAMERA_OFF_PHRASES):
+                        self.engine.camera.stop()
+                        addr = self.engine.active_personality.address_user_as
+                        await self._speak_short(f"Camera turned off, {addr}.")
+                        continue
+
+                    if any(p in norm for p in CAMERA_ON_PHRASES):
+                        addr = self.engine.active_personality.address_user_as
+                        try:
+                            if not self.engine.camera.is_active:
+                                self.engine.camera.start()
+                            if any(q in norm for q in CAMERA_QUERY_PHRASES) or any(
+                                q in norm
+                                for q in ("tell me", "analyze", "describe", "seeing", "holding", "read", "wearing")
+                            ):
+                                self._set_state(VoiceState.THINKING, "Analyzing camera frame...")
+                                frame_path = await self.engine.camera.capture_frame()
+                                try:
+                                    obs = await self.engine.vision.analyze_image(frame_path, prompt=transcript)
+                                finally:
+                                    try:
+                                        from pathlib import Path as _Path
+
+                                        _Path(frame_path).unlink(missing_ok=True)
+                                    except OSError:
+                                        pass
+                                self._emit_transcript(self.engine.active_personality.assistant_name, obs.summary)
+                                await self._speak_short(obs.summary[:500])
+                            else:
+                                await self._speak_short(f"Camera enabled, {addr}.")
+                        except Exception as exc:
+                            await self._speak_short(f"Unable to start camera, {addr}: {exc}")
+                        continue
+
+                    if any(p in norm for p in CAMERA_QUERY_PHRASES):
+                        addr = self.engine.active_personality.address_user_as
+                        if not self.engine.camera.is_active:
+                            await self._speak_short(
+                                f"Camera is off, {addr}. Say 'look through my camera' to enable it first."
+                            )
+                            continue
+                        self._set_state(VoiceState.THINKING, "Analyzing camera frame...")
+                        frame_path = await self.engine.camera.capture_frame()
+                        try:
+                            obs = await self.engine.vision.analyze_image(frame_path, prompt=transcript)
+                        finally:
+                            try:
+                                from pathlib import Path as _Path
+
+                                _Path(frame_path).unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                        self._emit_transcript(self.engine.active_personality.assistant_name, obs.summary)
+                        await self._speak_short(obs.summary[:500])
+                        continue
+
+                    if any(p in norm for p in SCREEN_VISION_PHRASES):
+                        self._set_state(VoiceState.THINKING, "Inspecting screen...")
+                        obs = await self.engine.vision.observe_screen(prompt=transcript)
+                        self._emit_transcript(self.engine.active_personality.assistant_name, obs.summary)
+                        await self._speak_short(obs.summary[:500])
+                        continue
+
+                    if _matches_control_phrase(norm, GESTURE_ON_PHRASES):
+                        self.engine.gesture.set_enabled(True)
+                        await self._speak_short(
+                            f"Gesture control enabled, {self.engine.active_personality.address_user_as}."
+                        )
+                        continue
+
+                    if _matches_control_phrase(norm, GESTURE_OFF_PHRASES):
+                        self.engine.gesture.set_enabled(False, cursor_enabled=False)
+                        await self._speak_short(
+                            f"Gesture control disabled, {self.engine.active_personality.address_user_as}."
+                        )
                         continue
 
                     if norm in EMERGENCY_STOP_PHRASES:

@@ -124,6 +124,36 @@ class Settings(BaseSettings):
     agent_step_timeout_seconds: float = Field(default=35.0, ge=5.0, le=180.0)
     agent_max_step_retries: int = Field(default=1, ge=0, le=3)
 
+    # Phase 7: Computer Vision, Screen Awareness & Visual Intelligence
+    vision_model: str = "qwen3-vl:4b"
+    vision_keep_alive: str = "2m"
+    vision_num_ctx: int = Field(default=4096, ge=1024, le=16384)
+    vision_num_predict: int = Field(default=512, ge=64, le=2048)
+    vision_timeout_seconds: float = Field(default=90.0, gt=0.0)
+    vision_max_image_dim: int = Field(default=1280, ge=320, le=2560)
+    vision_ocr_confidence_threshold: float = Field(default=0.55, ge=0.0, le=1.0)
+    vision_change_threshold: float = Field(default=0.03, ge=0.001, le=0.5)
+    screen_observation_max_seconds: float = Field(default=120.0, ge=5.0, le=600.0)
+    screen_sample_interval_seconds: float = Field(default=2.0, ge=0.5, le=30.0)
+    camera_enabled: bool = False
+    camera_device_index: int = Field(default=0, ge=0, le=10)
+    gesture_enabled: bool = False
+    gesture_cursor_enabled: bool = False
+    gesture_confidence_threshold: float = Field(default=0.72, ge=0.1, le=0.99)
+    gesture_stabilization_frames: int = Field(default=3, ge=1, le=15)
+    gesture_cooldown_seconds: float = Field(default=1.2, ge=0.2, le=10.0)
+    excluded_sensitive_apps: list[str] = Field(
+        default_factory=lambda: [
+            "1Password",
+            "Passwords",
+            "Keychain Access",
+            "Bitwarden",
+            "KeePassXC",
+            "LastPass",
+            "Dashlane",
+        ]
+    )
+
     @field_validator("ollama_base_url")
     @classmethod
     def _validate_local_ollama_url(cls, value: str) -> str:

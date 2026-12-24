@@ -74,6 +74,7 @@ memory_backup*
 enrollment_audio/
 speaker_profile.json
 config/speaker_profile.json
+JARVIS_photo_*.jpg
 
 # Downloaded AI / speech models
 models/

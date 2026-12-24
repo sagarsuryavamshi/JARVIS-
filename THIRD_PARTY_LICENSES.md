@@ -8,6 +8,7 @@ This document tracks the open-source models and Python libraries used by J.A.R.V
 | --- | --- | --- | --- |
 | Core LLM | `qwen3:8b` (via Ollama) | Apache-2.0 | Downloaded locally via Ollama |
 | Embeddings | `nomic-embed-text` (via Ollama) | Apache-2.0 | Downloaded locally via Ollama |
+| Vision LLM | `qwen3-vl:4b` (via Ollama) | Apache-2.0 | Downloaded locally via Ollama |
 | Speech-to-Text | `whisper.cpp` (`ggml-base.en.bin`) | MIT | OpenAI Whisper weights + MIT `whisper.cpp` |
 | Text-to-Speech | `Kokoro-82M` (`kokoro-v1.0.onnx`) | Apache-2.0 | Local ONNX runtime |
 | Voice Activity Detection | `Silero VAD` (`silero_vad.onnx`) | MIT | Local ONNX runtime |
@@ -19,7 +20,8 @@ This document tracks the open-source models and Python libraries used by J.A.R.V
 - `fastapi`, `uvicorn`, `starlette`, `pydantic`, `pydantic-settings`, `httpx`, `rich`, `numpy`, `psutil`, `send2trash`: MIT / BSD-3-Clause
 - `sounddevice` (PortAudio), `pywhispercpp`, `kokoro-onnx`, `onnxruntime`, `sherpa-onnx`, `sentencepiece`: MIT / Apache-2.0
 - `playwright` (Chromium browser automation): Apache-2.0
-- `pyobjc-framework-Quartz` (macOS-only adapter): MIT
+- `pyobjc-framework-Quartz`, `pyobjc-framework-Vision`, `pyobjc-framework-AVFoundation`, `pyobjc-framework-ScreenCaptureKit` (macOS-only adapters): MIT
+- `pillow` (HPND), `opencv-python-headless` (Apache-2.0)
 
 ## Distribution Privacy Guarantee
 

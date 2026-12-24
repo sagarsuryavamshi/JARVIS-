@@ -221,8 +221,62 @@ async def _run_local_chat(settings: Settings) -> int:
                     )
                     console.print(f"[bold]{task.state.value}[/bold]:\n{task.final_summary}")
                     continue
+                if cmd == "/see":
+                    prompt = arg or "What is on my screen?"
+                    obs = await engine.vision.observe_screen(prompt=prompt)
+                    console.print(
+                        f"[bold cyan][{obs.route_used.upper()}][/bold cyan] "
+                        f"({obs.app_name or 'Screen'} | conf={obs.confidence:.2f})\n{obs.summary}"
+                    )
+                    continue
+                if cmd == "/vision":
+                    sub = arg.lower().strip()
+                    if sub == "unload":
+                        ok = await engine.vision.unload_vision_model()
+                        console.print(f"[green]Unloaded {engine.settings.vision_model}: {ok}[/green]")
+                    elif sub == "screen start":
+                        console.print(engine.vision.screen.start_session())
+                    elif sub == "screen stop":
+                        console.print(engine.vision.screen.stop_session())
+                    else:
+                        from jarvis.platform import get_platform_adapter
+
+                        console.print({
+                            "permissions": get_platform_adapter().check_vision_permissions(),
+                            "screen": engine.vision.screen.session_status(),
+                            "camera": engine.camera.status(),
+                            "gesture": engine.gesture.status(),
+                        })
+                    continue
+                if cmd == "/camera":
+                    sub = arg.lower().strip()
+                    if sub == "start":
+                        try:
+                            console.print(engine.camera.start())
+                        except Exception as exc:
+                            console.print(f"[red]{exc}[/red]")
+                    elif sub == "stop":
+                        console.print(engine.camera.stop())
+                    elif sub == "list":
+                        console.print(engine.camera.list_cameras())
+                    else:
+                        console.print("[red]Usage: /camera start|stop|list[/red]")
+                    continue
+                if cmd == "/gesture":
+                    sub = arg.lower().strip()
+                    if sub == "on":
+                        console.print(engine.gesture.set_enabled(True))
+                    elif sub == "off":
+                        console.print(engine.gesture.set_enabled(False, cursor_enabled=False))
+                    else:
+                        console.print(engine.gesture.status())
+                    continue
                 if cmd == "/voice":
-                    await _run_voice_session(engine, settings, session.session_id)
+                    await _run_voice_session(engine, settings, session.session_id, standby=True, hands_free=False)
+                    continue
+                if cmd in ("/standby", "/hands-free", "/handsfree"):
+                    hf = cmd in ("/hands-free", "/handsfree")
+                    await _run_voice_session(engine, settings, session.session_id, standby=True, hands_free=hf)
                     continue
                 if cmd == "/clear":
                     await engine.sessions.clear_session(session.session_id)
@@ -262,6 +316,32 @@ async def _run_local_chat(settings: Settings) -> int:
                     continue
 
                 console.print(f"[red]Unknown command '{cmd}'. Type /help for options.[/red]")
+                continue
+
+            # Natural-language switches from text chat into voice / hands-free mode
+            low_text = " ".join(text.lower().replace("-", " ").split())
+            if any(
+                p in low_text
+                for p in (
+                    "switch to hands free",
+                    "hands free mode",
+                    "enable hands free",
+                    "start hands free",
+                )
+            ):
+                await _run_voice_session(engine, settings, session.session_id, standby=True, hands_free=True)
+                continue
+            if any(
+                p in low_text
+                for p in (
+                    "switch to voice",
+                    "voice control mode",
+                    "enable voice mode",
+                    "start voice mode",
+                    "switch to standby",
+                )
+            ):
+                await _run_voice_session(engine, settings, session.session_id, standby=True, hands_free=False)
                 continue
 
             console.print(
@@ -387,6 +467,9 @@ async def _run_voice_session(
     engine: JarvisEngine,
     settings: Settings,
     session_id: Optional[str] = None,
+    *,
+    standby: bool = True,
+    hands_free: bool = False,
 ) -> int:
     """Run real-time local voice conversation using Whisper.cpp, Silero VAD, and Kokoro-82M."""
     audio_status = check_audio_devices(
@@ -430,30 +513,55 @@ async def _run_voice_session(
         else:
             console.print(f"[bold bright_blue]{role}[/bold bright_blue] > {text}")
 
+    settings.hands_free_mode = hands_free
     pipeline = VoicePipeline(
         engine=engine,
         settings=settings,
         on_state_change=on_state,
         on_transcript=on_transcript,
     )
-    console.print(
-        f"[green]Voice mode active[/green] (Mic: [cyan]{audio_status.input_name}[/cyan] | "
-        f"Speaker: [cyan]{audio_status.output_name}[/cyan]).\n"
-        "[dim]Speak naturally, press Shift (or Enter) to interrupt, or Ctrl+C to stop.[/dim]\n"
-    )
+    if hands_free:
+        console.print(
+            f"[green]Hands-free voice mode active[/green] (Mic: [cyan]{audio_status.input_name}[/cyan] | "
+            f"Speaker: [cyan]{audio_status.output_name}[/cyan]).\n"
+            "[dim]No wake word needed; say 'Hey Jarvis' / 'Hey Friday' to switch, 'Require wake word' for standby, Ctrl+C to return to chat.[/dim]\n"
+        )
+    elif standby:
+        console.print(
+            f"[green]Voice standby mode active[/green] (Mic: [cyan]{audio_status.input_name}[/cyan] | "
+            f"Speaker: [cyan]{audio_status.output_name}[/cyan]).\n"
+            "[dim]Say 'Hey Jarvis' or 'Hey Friday' to talk, 'Hands-free mode' to stay listening, Ctrl+C to return to chat.[/dim]\n"
+        )
+    else:
+        console.print(
+            f"[green]Voice mode active[/green] (Mic: [cyan]{audio_status.input_name}[/cyan] | "
+            f"Speaker: [cyan]{audio_status.output_name}[/cyan]).\n"
+            "[dim]Speak naturally, press Shift (or Enter) to interrupt, or Ctrl+C to stop.[/dim]\n"
+        )
+
+    stop_enter_watch = asyncio.Event()
 
     async def _watch_enter_interrupt() -> None:
-        while True:
+        import select
+
+        while not stop_enter_watch.is_set():
             try:
-                await asyncio.to_thread(sys.stdin.readline)
+                ready, _, _ = await asyncio.to_thread(select.select, [sys.stdin], [], [], 0.2)
             except Exception:
                 break
-            if pipeline.state == VoiceState.SPEAKING:
-                pipeline.interrupt_speaking()
+            if stop_enter_watch.is_set():
+                break
+            if ready:
+                sys.stdin.readline()
+                if pipeline.state == VoiceState.SPEAKING:
+                    pipeline.interrupt_speaking()
 
     enter_task = asyncio.create_task(_watch_enter_interrupt())
     try:
-        await pipeline.run_loop(session_id=session_id)
+        if standby or hands_free:
+            await pipeline.run_wake_word_loop(session_id=session_id)
+        else:
+            await pipeline.run_loop(session_id=session_id)
     except KeyboardInterrupt:
         pipeline.request_stop()
         console.print("\n[dim]Voice mode stopped.[/dim]")
@@ -464,7 +572,12 @@ async def _run_voice_session(
         console.print(f"[bold red]Voice pipeline error:[/bold red] {exc}")
         return 1
     finally:
+        stop_enter_watch.set()
         enter_task.cancel()
+        try:
+            await enter_task
+        except asyncio.CancelledError:
+            pass
     return 0
 
 

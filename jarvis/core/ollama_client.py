@@ -176,12 +176,14 @@ class OllamaClient:
         options: Optional[Dict[str, Any]] = None,
         think: Optional[bool] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
+        model: Optional[str] = None,
+        keep_alive: Optional[Any] = None,
     ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
-            "model": self.model,
+            "model": model or self.model,
             "messages": messages,
             "stream": stream,
-            "keep_alive": self.keep_alive,
+            "keep_alive": self.keep_alive if keep_alive is None else keep_alive,
             "think": self.default_think if think is None else think,
         }
         if options:
@@ -214,15 +216,20 @@ class OllamaClient:
         options: Optional[Dict[str, Any]] = None,
         think: Optional[bool] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
+        model: Optional[str] = None,
+        keep_alive: Optional[Any] = None,
     ) -> OllamaChatResult:
         """Send a non-streaming chat request to Ollama."""
         client = await self._get_client()
+        target_model = model or self.model
         payload = self._build_chat_payload(
             messages=messages,
             stream=False,
             options=options,
             think=think,
             tools=tools,
+            model=target_model,
+            keep_alive=keep_alive,
         )
 
         try:
@@ -240,7 +247,7 @@ class OllamaClient:
 
         if response.status_code == 404:
             raise OllamaModelNotFoundError(
-                f"Model '{self.model}' was not found in Ollama. Run `ollama pull {self.model}`."
+                f"Model '{target_model}' was not found in Ollama. Run `ollama pull {target_model}`."
             )
 
         if response.status_code >= 400:
@@ -258,12 +265,25 @@ class OllamaClient:
         total_ns = data.get("total_duration")
         return OllamaChatResult(
             content=content,
-            model=data.get("model", self.model),
+            model=data.get("model", target_model),
             tool_calls=tool_calls,
             total_duration_ms=(total_ns / 1_000_000.0) if total_ns else None,
             prompt_eval_count=data.get("prompt_eval_count"),
             eval_count=data.get("eval_count"),
         )
+
+    async def unload_model(self, model_name: Optional[str] = None) -> bool:
+        """Request Ollama to unload a model from unified memory (keep_alive=0)."""
+        client = await self._get_client()
+        target = model_name or self.model
+        try:
+            resp = await client.post(
+                "/api/generate",
+                json={"model": target, "prompt": "", "keep_alive": 0, "stream": False},
+            )
+            return resp.status_code == 200
+        except Exception:
+            return False
 
     async def chat_stream(
         self,

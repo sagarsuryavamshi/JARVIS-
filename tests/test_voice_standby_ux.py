@@ -12,6 +12,7 @@ from jarvis.config import Settings
 from jarvis.core.engine import JarvisEngine
 from jarvis.voice.audio import AudioDeviceError
 from jarvis.voice.pipeline import (
+    EXIT_VOICE_PHRASES,
     HANDS_FREE_OFF_PHRASES,
     HANDS_FREE_ON_PHRASES,
     VoicePipeline,
@@ -112,6 +113,8 @@ def test_hands_free_toggle_and_phrases(tmp_path: Path) -> None:
     assert _matches_control_phrase(_normalize_command("Jarvis, hands free mode"), HANDS_FREE_ON_PHRASES)
     assert _matches_control_phrase(_normalize_command("stay awake"), HANDS_FREE_ON_PHRASES)
     assert _matches_control_phrase(_normalize_command("require wake word"), HANDS_FREE_OFF_PHRASES)
+    assert any(p in _normalize_command("switch to text chat") for p in EXIT_VOICE_PHRASES)
+    assert any(p in _normalize_command("back to terminal") for p in EXIT_VOICE_PHRASES)
 
 
 @pytest.mark.asyncio
