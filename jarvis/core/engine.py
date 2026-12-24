@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import re
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional
+from pathlib import Path
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
 
 from jarvis.agent import (
     AgentOrchestrator,
@@ -15,6 +18,8 @@ from jarvis.agent import (
     should_use_agent,
 )
 from jarvis.config import Settings
+from jarvis.core.attachments import AttachmentManager
+from jarvis.core.conversations import ConversationStore
 from jarvis.core.identity import AssistantIdentity, IdentityManager
 from jarvis.core.ollama_client import (
     OllamaChatResult,
@@ -33,6 +38,7 @@ from jarvis.memory import (
 )
 from jarvis.personality import build_system_prompt
 from jarvis.personality.registry import PersonalityProfile, PersonalityRegistry
+from jarvis.personality.switching import detect_personality_switch
 from jarvis.tools import (
     BlockedActionError,
     ConfirmationRequiredError,
@@ -40,7 +46,13 @@ from jarvis.tools import (
     ToolRegistry,
     create_default_tool_registry,
 )
+from jarvis.tools.macos import resolve_macos_app, suggest_macos_apps
 from jarvis.tools.memory_tools import register_memory_tools
+from jarvis.tools.timers import (
+    TimerAlarmManager,
+    parse_duration_seconds,
+    register_timer_alarm_tools,
+)
 from jarvis.tools.vision_tools import register_vision_tools
 from jarvis.vision import CameraManager, GestureController, VisionEngine
 
@@ -76,6 +88,280 @@ class EngineStreamEvent:
     total_duration_ms: Optional[float] = None
     prompt_eval_count: Optional[int] = None
     eval_count: Optional[int] = None
+    tools_used: List[str] = field(default_factory=list)
+    pending_approval_id: Optional[str] = None
+
+
+_DIRECT_APP_OPEN_RE = re.compile(
+    r"^(?:(?:please|kindly|hey|ok|okay)\s+)*"
+    r"(?:(?:i\s+(?:said|meant|want|need|would\s+like)\s+(?:you\s+)?(?:(?:to|two)\s+)?)|"
+    r"(?:can|could|would|will)\s+you\s+(?:please\s+)?|"
+    r"go\s+ahead\s+and\s+)?"
+    r"(?P<verb>open|launch|start|switch\s+to)\s+"
+    r"(?:up\s+)?(?:the\s+|my\s+|a\s+|an\s+)?"
+    r"(?P<pre_app>(?:application|app\s+(?:called|named))\s+(?:called\s+|named\s+)?)?"
+    r"(?P<target>[a-zA-Z0-9][a-zA-Z0-9\s._&+'-]{0,60}?)"
+    r"(?:\s+(?P<explicit_app>app|application))?"
+    r"(?:\s+(?:for\s+me|on\s+my\s+mac(?:book)?|in\s+my\s+laptop|please|now))?"
+    r"[.!?]*$",
+    re.IGNORECASE,
+)
+
+_NON_APP_TARGET_WORDS = frozenset(
+    {
+        "camera",
+        "webcam",
+        "mic",
+        "microphone",
+        "screen",
+        "display",
+        "file",
+        "folder",
+        "directory",
+        "path",
+        "project",
+        "repo",
+        "repository",
+        "url",
+        "link",
+        "website",
+        "webpage",
+        "site",
+        "page",
+        "tab",
+        "window",
+        "document",
+        "doc",
+        "sidebar",
+        "menu",
+        "chat",
+        "conversation",
+        "history",
+        "image",
+        "photo",
+        "picture",
+        "screenshot",
+        "this",
+        "that",
+        "it",
+        "something",
+        "door",
+        "web",
+        "react",
+        "next",
+        "flask",
+        "django",
+        "node",
+        "python",
+        "current",
+        "new",
+        "web app",
+        "react app",
+        "next app",
+        "flask app",
+        "django app",
+        "node app",
+        "python app",
+        "this app",
+        "that app",
+        "current app",
+        "voice mode",
+        "text mode",
+        "hands-free mode",
+        "hands free mode",
+    }
+)
+
+
+def extract_app_launch_request(text: str) -> Optional[Tuple[str, bool, str]]:
+    """Extract (target_name, had_explicit_app_word, action) for single-intent app launch/switch requests."""
+    cleaned = " ".join(text.strip().split())
+    if not cleaned or len(cleaned) > 120:
+        return None
+    if any(tok in cleaned for tok in ("/", "~", "http://", "https://", "www.")):
+        return None
+
+    m = _DIRECT_APP_OPEN_RE.match(cleaned)
+    if not m:
+        return None
+
+    verb_low = m.group("verb").lower().strip()
+    action = "switch" if verb_low.startswith("switch") else "open"
+    target = " ".join((m.group("target") or "").split()).strip()
+    explicit_app = bool(m.group("explicit_app") or m.group("pre_app"))
+    if not target:
+        return None
+
+    # Re-check stripped trailing "app"/"application" if regex captured it inside target
+    target_no_suffix = re.sub(r"\s+(?:app|application)$", "", target, flags=re.IGNORECASE).strip()
+    if target_no_suffix != target:
+        explicit_app = True
+        target = target_no_suffix
+
+    low = target.lower()
+    if low in _NON_APP_TARGET_WORDS:
+        return None
+    if any(sep in f" {low} " for sep in (" in ", " inside ", " with ", " and ", " then ")):
+        return None
+
+    # Avoid hijacking bare domain lookups such as "open youtube.com" or "open github.io"
+    if "." in low and low not in ("zoom.us",):
+        return None
+
+    return target, explicit_app, action
+
+
+def extract_audio_display_request(text: str) -> Optional[Dict[str, Any]]:
+    """Parse single-intent system volume and display brightness commands."""
+    cleaned = " ".join(text.strip().split())
+    if not cleaned or len(cleaned) > 120:
+        return None
+    low = cleaned.lower().rstrip(".!?")
+
+    # Never interfere with microphone mute or informational "how to" questions
+    if any(w in low for w in ("mic", "microphone", "how do i", "how to", "explain")):
+        return None
+
+    pct_match = re.search(r"\b(\d{1,3})\s*(?:%|percent)?\b", low)
+    pct_val = max(0, min(100, int(pct_match.group(1)))) if pct_match else None
+    is_relative_by = bool(re.search(r"\bby\s+\d{1,3}\s*(?:%|percent)?\b", low))
+
+    if "brightness" in low or re.search(r"\b(dim|brighten)\s+(the\s+)?screen\b", low):
+        if re.search(r"\b(what(?:'s| is)|check|get|current)\b", low):
+            return {"action": "get_brightness"}
+        if pct_val is not None and not is_relative_by and re.search(
+            r"\b(set|change|make|adjust|put|to|at|increase|raise|decrease|lower|reduce|brightness)\b",
+            low,
+        ):
+            return {"action": "set_brightness", "level": pct_val}
+        if re.search(r"\b(increase|raise|turn\s+up|up|higher|brighter|brighten)\b", low):
+            return {"action": "brightness_up", **({"level": pct_val} if pct_val is not None else {})}
+        if re.search(r"\b(decrease|lower|reduce|turn\s+down|down|dimmer|dim)\b", low):
+            return {"action": "brightness_down", **({"level": pct_val} if pct_val is not None else {})}
+        if re.search(r"\b(max|full)\b", low):
+            return {"action": "set_brightness", "level": 100}
+        if re.search(r"\b(min|minimum)\b", low):
+            return {"action": "set_brightness", "level": 5}
+
+    if "volume" in low or low in ("mute", "unmute", "mute audio", "unmute audio", "mute sound", "unmute sound", "louder", "quieter"):
+        if re.search(r"\bunmute\b", low):
+            return {"action": "unmute"}
+        if re.search(r"\bmute\b", low):
+            return {"action": "mute"}
+        if re.search(r"\b(what(?:'s| is)|check|get|current)\b", low):
+            return {"action": "get_volume"}
+        if pct_val is not None and not is_relative_by and re.search(
+            r"\b(set|change|make|adjust|put|to|at|increase|raise|decrease|lower|reduce|volume)\b",
+            low,
+        ):
+            return {"action": "set_volume", "level": pct_val}
+        if re.search(r"\b(increase|raise|turn\s+up|up|higher|louder|boost)\b", low):
+            return {"action": "volume_up", **({"level": pct_val} if pct_val is not None else {})}
+        if re.search(r"\b(decrease|lower|reduce|turn\s+down|down|quieter|softer)\b", low):
+            return {"action": "volume_down", **({"level": pct_val} if pct_val is not None else {})}
+        if re.search(r"\b(max|full)\b", low):
+            return {"action": "set_volume", "level": 100}
+
+    return None
+
+
+def extract_system_connectivity_request(text: str) -> Optional[Dict[str, str]]:
+    """Parse single-intent Wi-Fi, Bluetooth, AirDrop, and Dark Mode requests."""
+    cleaned = " ".join(text.strip().split())
+    if not cleaned or len(cleaned) > 120:
+        return None
+    low = cleaned.lower().rstrip(".!?")
+
+    if any(w in low for w in ("how do ", "how to ", "explain ", "what is ", "open ")):
+        # Do not hijack "open bluetooth" / "open system settings" unless explicit toggle below
+        if any(w in low for w in ("how do ", "how to ", "explain ", "what is ")):
+            return None
+
+    feature: Optional[str] = None
+    if re.search(r"\b(?:bluetooth|blue\s*tooth)\b", low):
+        feature = "bluetooth"
+    elif re.search(r"\b(?:wi-?fi|wifi)\b", low):
+        feature = "wifi"
+    elif re.search(r"\b(?:airdrop|air\s*drop)\b", low):
+        feature = "airdrop"
+    elif re.search(r"\b(?:dark\s*mode|light\s*mode)\b", low):
+        feature = "dark_mode"
+
+    if feature is None:
+        return None
+
+    if feature == "airdrop":
+        if re.search(r"\b(status|check|is\s+airdrop|what)\b", low):
+            return {"feature": "airdrop", "action": "status"}
+        if re.search(r"\bcontacts?\s*only\b", low):
+            return {"feature": "airdrop", "action": "contacts_only"}
+        if re.search(r"\b(turn\s+off|disable|switch\s+off|shut\s+off|off)\b", low):
+            return {"feature": "airdrop", "action": "off"}
+        if re.search(r"\beveryone\b", low):
+            return {"feature": "airdrop", "action": "everyone"}
+        if re.search(r"\b(turn\s+on|enable|switch\s+on|activate|start|on)\b", low):
+            return {"feature": "airdrop", "action": "on"}
+        return None
+
+    if feature == "dark_mode":
+        if "light mode" in low:
+            if re.search(r"\b(enable|turn\s+on|switch\s+to|set(?:\s+\w+){0,3}\s+to|activate|on)\b", low):
+                return {"feature": "dark_mode", "action": "off"}
+            if re.search(r"\b(disable|turn\s+off|off)\b", low):
+                return {"feature": "dark_mode", "action": "on"}
+        if re.search(r"\b(status|check|is\s+dark)\b", low):
+            return {"feature": "dark_mode", "action": "status"}
+        if re.search(r"\b(turn\s+off|disable|switch\s+off|off)\b", low):
+            return {"feature": "dark_mode", "action": "off"}
+        if re.search(r"\b(turn\s+on|enable|switch\s+to|set(?:\s+\w+){0,3}\s+to|switch\s+on|activate|on)\b", low):
+            return {"feature": "dark_mode", "action": "on"}
+        return None
+
+    if re.search(r"\b(status|check|is\s+(?:it|bluetooth|wi-?fi|wifi))\b", low):
+        return {"feature": feature, "action": "status"}
+    if re.search(r"\b(turn\s+off|disable|disconnect|switch\s+off|shut\s+off|off)\b", low):
+        return {"feature": feature, "action": "off"}
+    if re.search(r"\b(turn\s+on|enable|connect|switch\s+on|activate|start|on)\b", low):
+        return {"feature": feature, "action": "on"}
+    return None
+
+
+def extract_timer_alarm_request(text: str) -> Optional[Dict[str, Any]]:
+    """Parse single-intent countdown timer and alarm requests."""
+    cleaned = " ".join(text.strip().split())
+    if not cleaned or len(cleaned) > 140:
+        return None
+    low = cleaned.lower().rstrip(".!?")
+
+    if any(w in low for w in ("how do ", "how to ", "explain ", "what does ")):
+        return None
+
+    if re.match(
+        r"^(?:(?:please|can you|could you)\s+)?(?:list|show|check|what(?:'s| are)|any)\s+"
+        r"(?:active\s+|my\s+|running\s+)?(?:timers?|alarms?)\b",
+        low,
+    ):
+        return {"action": "list"}
+
+    cancel_m = re.match(
+        r"^(?:(?:please|can you|could you)\s+)?(?:cancel|delete|remove|clear|stop|turn\s+off)\s+"
+        r"(?:all\s+|the\s+|my\s+|active\s+)?(?:(?P<kind>timer|alarm)s?)\b",
+        low,
+    )
+    if cancel_m:
+        k = cancel_m.group("kind")
+        return {"action": "cancel", "kind": k}
+
+    if re.search(r"\b(set|start|create|add|put|make|run)\b.*\btimer\b|^timer\s+for\b", low):
+        dur = parse_duration_seconds(cleaned)
+        if dur is not None:
+            return {"action": "set_timer", "duration_seconds": dur}
+        return {"action": "set_timer", "duration_text": cleaned}
+
+    if re.search(r"\b(set|create|add|schedule|put|make|wake)\b.*\balarm\b|^alarm\s+(?:for|at)\b", low):
+        return {"action": "set_alarm", "alarm_time": cleaned}
+
+    return None
 
 
 class JarvisEngine:
@@ -92,6 +378,8 @@ class JarvisEngine:
         tool_registry: Optional[ToolRegistry] = None,
         memory_store: Optional[SQLiteMemoryStore] = None,
         agent_orchestrator: Optional[AgentOrchestrator] = None,
+        conversation_store: Optional[ConversationStore] = None,
+        attachment_manager: Optional[AttachmentManager] = None,
     ) -> None:
         self.settings = settings
         self.identity_manager = identity_manager or IdentityManager(
@@ -127,6 +415,9 @@ class JarvisEngine:
         self.capabilities.memory_store = self.memory
         self.tools = tool_registry or create_default_tool_registry()
         register_memory_tools(self.tools, self.memory)
+        timers_db_path = Path(settings.memory_db_path).parent / "timers_alarms.db"
+        self.timers = TimerAlarmManager(db_path=timers_db_path)
+        register_timer_alarm_tools(self.tools, self.timers)
         self.vision = VisionEngine(
             settings=settings,
             ollama=self.ollama,
@@ -159,6 +450,40 @@ class JarvisEngine:
             max_step_retries=settings.agent_max_step_retries,
         )
         self.capabilities.task_executor = self.agent
+        self.conversations = conversation_store or ConversationStore(db_path=settings.conversations_db_path)
+        self.attachments = attachment_manager or AttachmentManager(
+            base_dir=settings.attachments_dir,
+            max_size_mb=settings.max_attachment_size_mb,
+            max_prompt_chars=settings.max_attachment_text_chars,
+            vision=self.vision,
+        )
+        # Keep default runtime config/identity.json aligned with persisted config/personalities.json on startup
+        if (
+            self.identity_manager.config_path == Path("config/identity.json")
+            and self.personalities.config_path == Path("config/personalities.json")
+        ):
+            active = self.personalities.get_active()
+            ident = self.identity_manager.get_identity(auto_reload=False)
+            if (
+                ident.assistant_name != active.assistant_name
+                or ident.address_user_as != active.address_user_as
+                or ident.voice != active.voice
+                or ident.ui_accent != active.ui_accent
+            ):
+                synced = AssistantIdentity(
+                    assistant_name=active.assistant_name,
+                    creator=active.creator,
+                    address_user_as=active.address_user_as,
+                    personality=active.personality,
+                    voice=active.voice,
+                    language=active.language,
+                    speaking_speed=active.speaking_speed,
+                    wake_word=active.wake_phrase,
+                    greeting=active.greeting,
+                    ui_accent=active.ui_accent,
+                )
+                self.identity_manager._identity = synced
+                self.identity_manager._write_atomic_sync(synced)
         self.identity_manager.subscribe(self._on_identity_changed)
         self.personalities.subscribe(self._on_personality_changed)
 
@@ -208,7 +533,11 @@ class JarvisEngine:
 
     async def switch_personality(self, personality_id: str) -> PersonalityProfile:
         """Switch active personality and sync IdentityManager while preserving sessions."""
-        profile = await self.personalities.activate(personality_id)
+        current = self.active_personality
+        target_id = personality_id.strip().lower()
+        if current.id == target_id:
+            return current
+        profile = await self.personalities.activate(target_id)
         await self.identity_manager.update_identity(
             {
                 "assistant_name": profile.assistant_name,
@@ -225,6 +554,21 @@ class JarvisEngine:
         )
         return profile
 
+    async def _maybe_switch_from_text(
+        self,
+        text: str,
+    ) -> Tuple[Optional[PersonalityProfile], str]:
+        """Switch personality when user issues an explicit typed/spoken switch command."""
+        match = detect_personality_switch(
+            text,
+            self.personalities.list_personalities(include_disabled=False),
+            allow_mid_sentence_wake=False,
+        )
+        if match is None:
+            return None, text
+        switched = await self.switch_personality(match.profile.id)
+        return switched, match.remainder
+
     async def update_identity(self, updates: Dict[str, Any]) -> AssistantIdentity:
         """Update and persist assistant identity without touching sessions or capabilities."""
         return await self.identity_manager.update_identity(updates)
@@ -235,6 +579,12 @@ class JarvisEngine:
 
     async def startup_check(self) -> OllamaStatus:
         """Check local Ollama connectivity and model availability at startup."""
+        try:
+            rearmed = await self.timers.restore_pending()
+            if rearmed:
+                logger.info("Restored %d pending timer/alarm entries.", rearmed)
+        except Exception as exc:
+            logger.debug("Timer restoration skipped: %s", exc)
         status = await self.ollama.check_health()
         current_identity = self.identity
         if not status.reachable:
@@ -267,6 +617,8 @@ class JarvisEngine:
         self.vision.screen.stop_session()
         self.camera.stop()
         self.gesture.set_enabled(False, cursor_enabled=False)
+        self.attachments.cleanup_all_temporary()
+        await self.timers.shutdown()
         await self.ollama.close()
 
     def _build_system_prompt(
@@ -394,6 +746,179 @@ class JarvisEngine:
             return f"Cancelled pending action: {latest.summary}."
         return None
 
+    async def _run_direct_tool(
+        self,
+        *,
+        tool_name: str,
+        arguments: Dict[str, Any],
+        session_id: str,
+        identity: AssistantIdentity,
+        temporary: bool = False,
+        approval_id: Optional[str] = None,
+        on_tool_status: Optional[Callable[[str], None]] = None,
+        status_label: Optional[str] = None,
+    ) -> Tuple[Optional[Any], Optional[str], Optional[str]]:
+        if on_tool_status is not None:
+            on_tool_status(status_label or f"Running {tool_name}...")
+        try:
+            t_res = await self.tools.execute(
+                tool_name,
+                arguments,
+                session_id=session_id,
+                personality_id=self.active_personality.id,
+                approval_id=approval_id,
+            )
+            if not temporary:
+                await self._record_verified_tool_outcome(
+                    session_id=session_id,
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    success=t_res.success,
+                    output=t_res.output,
+                )
+            return t_res, None, None
+        except ConfirmationRequiredError as exc:
+            msg = (
+                f"Confirmation required to {exc.approval.summary}, "
+                f"{identity.address_user_as}. Say 'approve' or confirm ID {exc.approval.approval_id} to proceed."
+            )
+            return None, msg, exc.approval.approval_id
+        except (BlockedActionError, EmergencyStopActiveError) as exc:
+            return None, f"Blocked: {exc}", None
+
+    async def _maybe_handle_direct_system_action(
+        self,
+        cleaned_message: str,
+        *,
+        session_id: str,
+        identity: AssistantIdentity,
+        temporary: bool = False,
+        approval_id: Optional[str] = None,
+        on_tool_status: Optional[Callable[[str], None]] = None,
+    ) -> Optional[Tuple[str, List[str], Optional[str]]]:
+        """Deterministically execute single-intent app, audio/brightness, and timer/alarm actions."""
+        addr = identity.address_user_as
+
+        # 1. Volume / Display Brightness
+        if self.tools.get("system_audio_display") is not None:
+            ad_args = extract_audio_display_request(cleaned_message)
+            if ad_args is not None:
+                t_res, err_reply, err_approval = await self._run_direct_tool(
+                    tool_name="system_audio_display",
+                    arguments=ad_args,
+                    session_id=session_id,
+                    identity=identity,
+                    temporary=temporary,
+                    approval_id=approval_id,
+                    on_tool_status=on_tool_status,
+                    status_label=f"Adjusting {ad_args['action'].replace('_', ' ')}...",
+                )
+                if err_reply is not None:
+                    return err_reply, ["system_audio_display"], err_approval
+                assert t_res is not None
+                if not t_res.success:
+                    return f"Couldn't update that, {addr}: {t_res.output}", ["system_audio_display"], None
+                return f"{t_res.output}", ["system_audio_display"], None
+
+        # 1b. Wi-Fi / Bluetooth / AirDrop / Dark Mode
+        if self.tools.get("system_connectivity") is not None:
+            sc_args = extract_system_connectivity_request(cleaned_message)
+            if sc_args is not None:
+                t_res, err_reply, err_approval = await self._run_direct_tool(
+                    tool_name="system_connectivity",
+                    arguments=sc_args,
+                    session_id=session_id,
+                    identity=identity,
+                    temporary=temporary,
+                    approval_id=approval_id,
+                    on_tool_status=on_tool_status,
+                    status_label=f"Updating {sc_args['feature'].replace('_', ' ')}...",
+                )
+                if err_reply is not None:
+                    return err_reply, ["system_connectivity"], err_approval
+                assert t_res is not None
+                if not t_res.success:
+                    return f"Couldn't update {sc_args['feature']}: {t_res.output}", ["system_connectivity"], None
+                return f"{t_res.output}", ["system_connectivity"], None
+
+        # 2. Timers & Alarms
+        if self.tools.get("manage_timer_alarm") is not None:
+            ta_args = extract_timer_alarm_request(cleaned_message)
+            if ta_args is not None:
+                t_res, err_reply, err_approval = await self._run_direct_tool(
+                    tool_name="manage_timer_alarm",
+                    arguments=ta_args,
+                    session_id=session_id,
+                    identity=identity,
+                    temporary=temporary,
+                    approval_id=approval_id,
+                    on_tool_status=on_tool_status,
+                    status_label="Updating timer/alarm...",
+                )
+                if err_reply is not None:
+                    return err_reply, ["manage_timer_alarm"], err_approval
+                assert t_res is not None
+                return t_res.output, ["manage_timer_alarm"], None
+
+        # 3. Installed macOS Applications
+        if self.tools.get("manage_application") is None:
+            return None
+
+        parsed = extract_app_launch_request(cleaned_message)
+        if parsed is None:
+            return None
+
+        candidate, explicit_app_hint, action = parsed
+        resolved = await asyncio.to_thread(
+            resolve_macos_app,
+            candidate,
+            allow_fuzzy=True,
+            refresh_on_miss=True,
+            explicit_app_hint=explicit_app_hint,
+        )
+
+        if resolved is None:
+            if not explicit_app_hint:
+                # Could be a general conversational request (e.g., "open a bank account"); let LLM handle.
+                return None
+            suggestions = await asyncio.to_thread(suggest_macos_apps, candidate)
+            hint = f" Closest matches: {', '.join(suggestions)}." if suggestions else ""
+            return (
+                f"I couldn't find an installed application named \"{candidate}\" on this Mac, "
+                f"{addr}.{hint}",
+                [],
+                None,
+            )
+
+        args = {"action": action, "app_name": resolved.name}
+        t_res, err_reply, err_approval = await self._run_direct_tool(
+            tool_name="manage_application",
+            arguments=args,
+            session_id=session_id,
+            identity=identity,
+            temporary=temporary,
+            approval_id=approval_id,
+            on_tool_status=on_tool_status,
+            status_label=f"Running manage_application ({resolved.name})...",
+        )
+        if err_reply is not None:
+            return err_reply, ["manage_application"], err_approval
+        assert t_res is not None
+
+        if not t_res.success:
+            return (
+                f"I couldn't {action} {resolved.name}: {t_res.output}",
+                ["manage_application"],
+                None,
+            )
+        if action == "switch":
+            reply = f"Switched to {resolved.name}, {addr}."
+        elif t_res.verified:
+            reply = f"{resolved.name} is open, {addr}."
+        else:
+            reply = f"{t_res.output}"
+        return reply, ["manage_application"], None
+
     @staticmethod
     def _format_agent_reply(task: AgentTask, address_user_as: str) -> str:
         if task.state == AgentTaskState.WAITING_FOR_APPROVAL:
@@ -420,6 +945,7 @@ class JarvisEngine:
         trusted_speaker: bool = True,
         speaker_id: str = "owner",
         force_agent: bool = False,
+        temporary: bool = False,
     ) -> EngineReply:
         """Process a user message with memory retrieval, optional agent planning, and tool calling."""
         cleaned = user_message.strip()
@@ -435,6 +961,21 @@ class JarvisEngine:
             trusted=trusted_speaker,
             speaker_id=speaker_id,
         )
+
+        switched_profile, remainder = await self._maybe_switch_from_text(cleaned)
+        if switched_profile is not None:
+            current_identity = self.identity
+            if not remainder.strip():
+                confirm_text = switched_profile.greeting
+                await self.sessions.append_message(session.session_id, "assistant", confirm_text)
+                return EngineReply(
+                    session_id=session.session_id,
+                    assistant_name=current_identity.assistant_name,
+                    content=confirm_text,
+                    model=self.settings.ollama_model,
+                    message_count=session.message_count,
+                )
+            cleaned = remainder.strip()
 
         if use_tools:
             approval_reply = await self._maybe_handle_pending_approval(cleaned, session.session_id)
@@ -463,6 +1004,33 @@ class JarvisEngine:
                     model=self.settings.ollama_model,
                     message_count=session.message_count,
                     pending_approval_id=task.pending_approval_id,
+                )
+
+            direct_action = await self._maybe_handle_direct_system_action(
+                cleaned,
+                session_id=session.session_id,
+                identity=current_identity,
+                temporary=temporary,
+                approval_id=approval_id,
+            )
+            if direct_action is not None:
+                reply_text, d_tools, d_approval = direct_action
+                await self.sessions.append_message(session.session_id, "assistant", reply_text)
+                if not temporary:
+                    await self._post_turn_memory_hooks(
+                        user_text=cleaned,
+                        session=session,
+                        trusted_speaker=trusted_speaker,
+                        speaker_id=speaker_id,
+                    )
+                return EngineReply(
+                    session_id=session.session_id,
+                    assistant_name=current_identity.assistant_name,
+                    content=reply_text,
+                    model=self.settings.ollama_model,
+                    message_count=session.message_count,
+                    tools_used=d_tools,
+                    pending_approval_id=d_approval,
                 )
 
         retrieved = (
@@ -515,13 +1083,14 @@ class JarvisEngine:
                         approval_id=approval_id,
                     )
                     tool_output = t_res.output
-                    await self._record_verified_tool_outcome(
-                        session_id=session.session_id,
-                        tool_name=tc.name,
-                        arguments=tc.arguments,
-                        success=t_res.success,
-                        output=t_res.output,
-                    )
+                    if not temporary:
+                        await self._record_verified_tool_outcome(
+                            session_id=session.session_id,
+                            tool_name=tc.name,
+                            arguments=tc.arguments,
+                            success=t_res.success,
+                            output=t_res.output,
+                        )
                 except ConfirmationRequiredError as exc:
                     pending_approval_id = exc.approval.approval_id
                     reply_text = (
@@ -553,12 +1122,13 @@ class JarvisEngine:
         if reply_text:
             await self.sessions.append_message(session.session_id, "assistant", reply_text)
 
-        await self._post_turn_memory_hooks(
-            user_text=cleaned,
-            session=session,
-            trusted_speaker=trusted_speaker,
-            speaker_id=speaker_id,
-        )
+        if not temporary:
+            await self._post_turn_memory_hooks(
+                user_text=cleaned,
+                session=session,
+                trusted_speaker=trusted_speaker,
+                speaker_id=speaker_id,
+            )
 
         return EngineReply(
             session_id=session.session_id,
@@ -584,21 +1154,41 @@ class JarvisEngine:
         trusted_speaker: bool = True,
         speaker_id: str = "owner",
         force_agent: bool = False,
+        temporary: bool = False,
+        attachment_context: Optional[str] = None,
     ) -> AsyncIterator[EngineStreamEvent]:
         """Process a user message with memory retrieval, optional agent planning, and streaming."""
         cleaned = user_message.strip()
-        if not cleaned:
+        if not cleaned and not attachment_context:
             raise ValueError("User message cannot be empty.")
 
         current_identity = self.identity
         session = await self.sessions.get_or_create_session(session_id)
+        session_user_content = f"{cleaned}\n\n{attachment_context}".strip() if attachment_context else cleaned
         await self.sessions.append_message(
             session.session_id,
             "user",
-            cleaned,
+            session_user_content,
             trusted=trusted_speaker,
             speaker_id=speaker_id,
         )
+
+        switched_profile, remainder = await self._maybe_switch_from_text(cleaned)
+        if switched_profile is not None:
+            current_identity = self.identity
+            if not remainder.strip():
+                confirm_text = switched_profile.greeting
+                await self.sessions.append_message(session.session_id, "assistant", confirm_text)
+                yield EngineStreamEvent(
+                    session_id=session.session_id,
+                    content=confirm_text,
+                    done=True,
+                    assistant_name=current_identity.assistant_name,
+                    model=self.settings.ollama_model,
+                    message_count=session.message_count,
+                )
+                return
+            cleaned = remainder.strip()
 
         if use_tools:
             approval_reply = await self._maybe_handle_pending_approval(cleaned, session.session_id)
@@ -638,6 +1228,43 @@ class JarvisEngine:
                     assistant_name=current_identity.assistant_name,
                     model=self.settings.ollama_model,
                     message_count=session.message_count,
+                    pending_approval_id=task.pending_approval_id,
+                )
+                return
+
+            direct_action = await self._maybe_handle_direct_system_action(
+                cleaned,
+                session_id=session.session_id,
+                identity=current_identity,
+                temporary=temporary,
+                on_tool_status=on_tool_status,
+            )
+            if direct_action is not None:
+                reply_text, d_tools, d_approval = direct_action
+                await self.sessions.append_message(session.session_id, "assistant", reply_text)
+                if not temporary:
+                    await self._post_turn_memory_hooks(
+                        user_text=cleaned,
+                        session=session,
+                        trusted_speaker=trusted_speaker,
+                        speaker_id=speaker_id,
+                    )
+                yield EngineStreamEvent(
+                    session_id=session.session_id,
+                    content=reply_text,
+                    done=False,
+                    assistant_name=current_identity.assistant_name,
+                    model=self.settings.ollama_model,
+                )
+                yield EngineStreamEvent(
+                    session_id=session.session_id,
+                    content="",
+                    done=True,
+                    assistant_name=current_identity.assistant_name,
+                    model=self.settings.ollama_model,
+                    message_count=session.message_count,
+                    tools_used=d_tools,
+                    pending_approval_id=d_approval,
                 )
                 return
 
@@ -654,6 +1281,7 @@ class JarvisEngine:
         )
         options = self.settings.ollama_options(option_overrides)
         ollama_tools = self.tools.get_ollama_tools() if (use_tools and self.tools.list_tools()) else None
+        tools_used: List[str] = []
 
         for _ in range(4):
             accumulated: list[str] = []
@@ -684,12 +1312,13 @@ class JarvisEngine:
                 full_reply = "".join(accumulated).strip()
                 if full_reply:
                     await self.sessions.append_message(session.session_id, "assistant", full_reply)
-                await self._post_turn_memory_hooks(
-                    user_text=cleaned,
-                    session=session,
-                    trusted_speaker=trusted_speaker,
-                    speaker_id=speaker_id,
-                )
+                if not temporary:
+                    await self._post_turn_memory_hooks(
+                        user_text=cleaned,
+                        session=session,
+                        trusted_speaker=trusted_speaker,
+                        speaker_id=speaker_id,
+                    )
                 yield EngineStreamEvent(
                     session_id=session.session_id,
                     content="",
@@ -700,6 +1329,7 @@ class JarvisEngine:
                     total_duration_ms=final_chunk.total_duration_ms if final_chunk else None,
                     prompt_eval_count=final_chunk.prompt_eval_count if final_chunk else None,
                     eval_count=final_chunk.eval_count if final_chunk else None,
+                    tools_used=list(dict.fromkeys(tools_used)),
                 )
                 return
 
@@ -715,6 +1345,7 @@ class JarvisEngine:
                 }
             )
             for tc in collected_calls:
+                tools_used.append(tc.name)
                 if on_tool_status is not None:
                     on_tool_status(f"Running {tc.name}...")
                 try:
@@ -725,13 +1356,14 @@ class JarvisEngine:
                         personality_id=self.active_personality.id,
                     )
                     tool_output = t_res.output
-                    await self._record_verified_tool_outcome(
-                        session_id=session.session_id,
-                        tool_name=tc.name,
-                        arguments=tc.arguments,
-                        success=t_res.success,
-                        output=t_res.output,
-                    )
+                    if not temporary:
+                        await self._record_verified_tool_outcome(
+                            session_id=session.session_id,
+                            tool_name=tc.name,
+                            arguments=tc.arguments,
+                            success=t_res.success,
+                            output=t_res.output,
+                        )
                 except ConfirmationRequiredError as exc:
                     msg = (
                         f"Confirmation required to {exc.approval.summary}, "
@@ -745,6 +1377,8 @@ class JarvisEngine:
                         assistant_name=current_identity.assistant_name,
                         model=self.settings.ollama_model,
                         message_count=session.message_count,
+                        tools_used=list(dict.fromkeys(tools_used)),
+                        pending_approval_id=exc.approval.approval_id,
                     )
                     return
                 except (BlockedActionError, EmergencyStopActiveError) as exc:

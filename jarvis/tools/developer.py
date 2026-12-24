@@ -168,7 +168,10 @@ def register_developer_tools(registry) -> None:
     registry.register(
         ToolDefinition(
             name="open_vscode",
-            description="Open an authorized project directory in Visual Studio Code.",
+            description=(
+                "Open a specific authorized project directory in Visual Studio Code (requires project_path). "
+                "To simply launch the Visual Studio Code app without a folder, use manage_application."
+            ),
             parameters_model=OpenVSCodeArgs,
             handler=_handle_open_vscode,
             risk_level=RiskLevel.SAFE,

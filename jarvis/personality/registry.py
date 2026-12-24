@@ -134,8 +134,19 @@ class PersonalityRegistry:
         self._profiles: Dict[str, PersonalityProfile] = {}
         self._load_or_initialize_sync()
 
+    @property
+    def override_path(self) -> Path:
+        return self.config_path.with_name(f"{self.config_path.stem}.local{self.config_path.suffix}")
+
+    def _effective_path(self) -> Path:
+        ov = self.override_path
+        if ov.exists() and ov.stat().st_size > 0:
+            return ov
+        return self.config_path
+
     def _load_or_initialize_sync(self) -> None:
-        if not self.config_path.exists() or self.config_path.stat().st_size == 0:
+        target = self._effective_path()
+        if not target.exists() or target.stat().st_size == 0:
             self._profiles = default_personalities()
             self._active_id = "jarvis"
             self._write_atomic_sync()
@@ -143,9 +154,10 @@ class PersonalityRegistry:
         self._read_and_validate_sync()
 
     def _read_and_validate_sync(self) -> None:
-        raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+        target = self._effective_path()
+        raw = json.loads(target.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
-            raise ValueError(f"Personalities config at {self.config_path} must be a JSON object.")
+            raise ValueError(f"Personalities config at {target} must be a JSON object.")
 
         raw_profiles = raw.get("personalities") or {}
         parsed: Dict[str, PersonalityProfile] = {}
@@ -165,10 +177,11 @@ class PersonalityRegistry:
 
         self._profiles = parsed
         self._active_id = active_id
-        self._last_mtime = self.config_path.stat().st_mtime
+        self._last_mtime = self._effective_path().stat().st_mtime
 
     def _write_atomic_sync(self) -> None:
-        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        target = self._effective_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "active_personality": self._active_id,
             "personalities": {
@@ -177,15 +190,15 @@ class PersonalityRegistry:
         }
         text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
         fd, tmp_path = tempfile.mkstemp(
-            dir=str(self.config_path.parent),
+            dir=str(target.parent),
             prefix=".personalities_",
             suffix=".tmp",
         )
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(text)
-            os.replace(tmp_path, self.config_path)
-            self._last_mtime = self.config_path.stat().st_mtime
+            os.replace(tmp_path, target)
+            self._last_mtime = target.stat().st_mtime
         except Exception:
             if os.path.exists(tmp_path):
                 os.unlink(tmp_path)
@@ -204,9 +217,10 @@ class PersonalityRegistry:
                 logger.warning("Personality listener error: %s", exc)
 
     def _maybe_auto_reload(self) -> None:
-        if self.config_path.exists():
+        target = self._effective_path()
+        if target.exists():
             try:
-                mtime = self.config_path.stat().st_mtime
+                mtime = target.stat().st_mtime
                 if self._last_mtime is None or mtime > self._last_mtime:
                     prev_active = self._profiles.get(self._active_id)
                     self._read_and_validate_sync()
@@ -214,7 +228,7 @@ class PersonalityRegistry:
                     if prev_active != curr_active:
                         self._notify(curr_active)
             except Exception as exc:
-                logger.warning("Failed to auto-reload %s: %s", self.config_path, exc)
+                logger.warning("Failed to auto-reload %s: %s", target, exc)
 
     def get_active(self, auto_reload: bool = True) -> PersonalityProfile:
         """Return the currently active personality profile."""
@@ -254,6 +268,8 @@ class PersonalityRegistry:
             profile = self._profiles[pid]
             if not profile.enabled:
                 raise ValueError(f"Personality '{personality_id}' is disabled.")
+            if self._active_id == pid:
+                return profile
             self._active_id = pid
             self._write_atomic_sync()
         logger.info("Activated personality '%s' (%s).", profile.id, profile.assistant_name)

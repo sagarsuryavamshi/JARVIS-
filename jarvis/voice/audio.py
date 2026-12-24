@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import queue as thread_queue
 import threading
 import time
 from dataclasses import dataclass
-from typing import Optional, Tuple, Union
+from typing import Callable, Optional, Tuple, Union
 
 import numpy as np
+
+from jarvis.voice.analyzer import AudioAnalysisFrame, RealtimeAudioAnalyzer
 
 logger = logging.getLogger("jarvis.voice.audio")
 
@@ -232,11 +235,58 @@ def trim_silence(
     return samples[start:end]
 
 
+def compute_normalized_level(
+    samples: np.ndarray,
+    *,
+    noise_floor_db: float = -52.0,
+    ceiling_db: float = -12.0,
+) -> Tuple[float, float]:
+    """Compute silence-gated normalized dBFS level and spectral brightness in [0, 1].
+
+    Never retains or exposes raw PCM samples.
+    """
+    if samples.size == 0:
+        return 0.0, 0.0
+    arr = np.asarray(samples, dtype=np.float32).ravel()
+    mean_sq = float(np.mean(arr * arr))
+    if not math.isfinite(mean_sq) or mean_sq <= 1e-14:
+        return 0.0, 0.0
+    rms = math.sqrt(mean_sq)
+    db = 20.0 * math.log10(max(rms, 1e-7))
+    if db <= noise_floor_db:
+        return 0.0, 0.0
+    span = max(1.0, ceiling_db - noise_floor_db)
+    level = max(0.0, min(1.0, (db - noise_floor_db) / span))
+    brightness = 0.0
+    if arr.size >= 4:
+        diff = np.diff(arr)
+        hf_sq = float(np.mean(diff * diff))
+        brightness = max(0.0, min(1.0, hf_sq / (2.5 * mean_sq + 1e-9)))
+    return level, brightness
+
+
 class InterruptibleAudioPlayer:
     """Plays synthesized speech buffers with sub-30 ms interruption support."""
 
-    def __init__(self, output_device: Optional[Union[int, str]] = None) -> None:
+    def __init__(
+        self,
+        output_device: Optional[Union[int, str]] = None,
+        on_playback_level: Optional[Callable[[float, float], None]] = None,
+        on_playback_metrics: Optional[Callable[[AudioAnalysisFrame, float], None]] = None,
+        profile_key: str = "jarvis",
+    ) -> None:
         self.output_device = output_device
+        self.on_playback_level = on_playback_level
+        self.on_playback_metrics = on_playback_metrics
+        self.profile_key = profile_key
+        self._tts_analyzer = RealtimeAudioAnalyzer(
+            base_noise_floor_db=-52.0,
+            default_ceiling_db=-12.0,
+            attack_tau_s=0.024,
+            release_tau_s=0.135,
+            band_release_tau_s=0.115,
+            delta_release_tau_s=0.080,
+        )
         self._stop_event = threading.Event()
         self._playing = False
         self._last_stopped_at: float = 0.0
@@ -249,13 +299,59 @@ class InterruptibleAudioPlayer:
     def last_stopped_at(self) -> float:
         return self._last_stopped_at
 
+    def reset_analyzer(self) -> None:
+        """Clear smoothed TTS audio analyzer envelopes immediately."""
+        self._tts_analyzer.reset()
+
+    def _emit_playback_zero(self) -> None:
+        self._tts_analyzer.reset(self.profile_key)
+        if self.on_playback_metrics is not None:
+            try:
+                self.on_playback_metrics(
+                    AudioAnalysisFrame(
+                        source="tts",
+                        profile_key=self.profile_key,
+                        timestamp=time.monotonic(),
+                    ),
+                    0.0,
+                )
+            except Exception:
+                pass
+        if self.on_playback_level is not None:
+            try:
+                self.on_playback_level(0.0, 0.0)
+            except Exception:
+                pass
+
+    def _emit_playback_chunk(self, chunk: np.ndarray, sample_rate: int, stream_latency: float) -> None:
+        if self.on_playback_metrics is None and self.on_playback_level is None:
+            return
+        frame = self._tts_analyzer.analyze_frame(
+            chunk,
+            sample_rate,
+            source="tts",
+            profile_key=self.profile_key,
+        )
+        if self.on_playback_metrics is not None:
+            try:
+                self.on_playback_metrics(frame, stream_latency)
+            except Exception:
+                pass
+        if self.on_playback_level is not None:
+            try:
+                self.on_playback_level(frame.rms, frame.brightness)
+            except Exception:
+                pass
+
     def stop(self) -> None:
         """Immediately abort active audio playback."""
         self._stop_event.set()
+        self._emit_playback_zero()
 
     def reset(self) -> None:
         """Clear stop signal before starting a new response."""
         self._stop_event.clear()
+        self._tts_analyzer.reset()
 
     def _resample_for_output(
         self,
@@ -295,6 +391,7 @@ class InterruptibleAudioPlayer:
         total = audio.shape[0]
 
         self._playing = True
+        self._tts_analyzer.reset(self.profile_key)
         try:
             with sd.OutputStream(
                 samplerate=out_sr,
@@ -303,16 +400,22 @@ class InterruptibleAudioPlayer:
                 device=self.output_device,
                 blocksize=block_frames,
             ) as stream:
+                try:
+                    stream_latency = max(0.0, min(0.16, float(getattr(stream, "latency", 0.0) or 0.0)))
+                except (TypeError, ValueError):
+                    stream_latency = 0.0
                 while idx < total:
                     if self._stop_event.is_set():
                         return False
                     end = min(total, idx + block_frames)
+                    self._emit_playback_chunk(audio[idx:end, 0], out_sr, stream_latency)
                     stream.write(audio[idx:end])
                     idx = end
             return True
         finally:
             self._playing = False
             self._last_stopped_at = time.monotonic()
+            self._emit_playback_zero()
 
     async def play(self, samples: np.ndarray, sample_rate: int) -> bool:
         """Play audio asynchronously; returns True if completed, False if interrupted."""
@@ -329,7 +432,9 @@ class InterruptibleAudioPlayer:
 
         stream = None
         out_sr: Optional[int] = None
+        stream_latency = 0.0
         self._playing = True
+        self._tts_analyzer.reset(self.profile_key)
         try:
             while not self._stop_event.is_set():
                 try:
@@ -355,6 +460,10 @@ class InterruptibleAudioPlayer:
                         blocksize=block_frames,
                     )
                     stream.start()
+                    try:
+                        stream_latency = max(0.0, min(0.16, float(getattr(stream, "latency", 0.0) or 0.0)))
+                    except (TypeError, ValueError):
+                        stream_latency = 0.0
 
                 resampled = self._resample_for_output(samples, sample_rate, out_sr)
                 audio = np.asarray(resampled, dtype=np.float32).reshape(-1, 1)
@@ -365,6 +474,7 @@ class InterruptibleAudioPlayer:
                     if self._stop_event.is_set():
                         return False
                     end = min(total, idx + block_frames)
+                    self._emit_playback_chunk(audio[idx:end, 0], out_sr, stream_latency)
                     stream.write(audio[idx:end])
                     idx = end
             return False
@@ -377,6 +487,7 @@ class InterruptibleAudioPlayer:
                     pass
             self._playing = False
             self._last_stopped_at = time.monotonic()
+            self._emit_playback_zero()
 
     async def play_stream(
         self,

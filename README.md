@@ -1,6 +1,6 @@
 # J.A.R.V.I.S. / FRIDAY — Local-First Personal AI Assistant
 
-**Completed Phases: 1 (Core Intelligence), Dynamic Identity, 2 (Real-Time Voice), 3 (Multi-Personality & Wake Word), 3.5 (Speaker Verification), 4 (macOS Control & Tools), 5 (Permanent Memory), Cross-Platform Architecture Readiness, 6 (Autonomous Agent Intelligence), and 7 (Computer Vision, Screen Awareness & Visual Intelligence).**
+**Completed Phases: 1 (Core Intelligence), Dynamic Identity, 2 (Real-Time Voice), 3 (Multi-Personality & Wake Word), 3.5 (Speaker Verification), 4 (macOS Control & Tools), 5 (Permanent Memory), Cross-Platform Readiness, 6 (Autonomous Agent), 7 & 7.5 (Vision & Unified Voice/Text), 9.1 (Desktop App Foundation), 9.15 (Graphics Foundation), 9.2 (Living 3D Entity & Starfield), 9.3 (Dual Personality Transition), 9.4 (Audio-Reactive FFT Shaders), and 9.6 (Advanced Multimodal Chat & System Controls).** *(Phases 8 and 9.5 remain postponed.)*
 
 J.A.R.V.I.S. is a 100% local-first personal AI assistant built for Apple Silicon (macOS, 16 GB unified memory) using Python 3.12, FastAPI, Ollama (`qwen3:8b` & `nomic-embed-text`), `whisper.cpp`, `Kokoro-82M`, `Silero VAD`, and `Sherpa-ONNX`. There are **zero paid or external API dependencies**.
 
@@ -120,8 +120,8 @@ Always-ready multi-personality standby mode (Sherpa-ONNX KWS listening for `"Hey
 python run_cli.py --standby
 ```
 
-### 4. Multi-Personality Configuration (`config/personalities.json`)
-Personalities are stored in `config/personalities.json` with two defaults (**J.A.R.V.I.S.** with `bm_george` / electric blue `#00B4FF`, and **FRIDAY** with `af_heart` / amber orange `#FF9500`). Both share the single `qwen3:8b` model and conversation context. You can add, edit, disable, or remove personalities via `config/personalities.json` or the `/personalities` API endpoints without modifying source code.
+### 4. Multi-Personality & Local Overrides (`config/personalities.json` & `config/*.local.json`)
+Personalities are stored in `config/personalities.json` with two defaults (**J.A.R.V.I.S.** with `bm_george` / cyan blue `#38BDF8`, and **FRIDAY** with `af_heart` / rose pink `#F472B6`). Both share the single `qwen3:8b` model, memory database, tools, and active conversation context. To keep personal names and preferences out of Git commits, create gitignored local override files (`config/identity.local.json` and `config/personalities.local.json`)—both `IdentityManager` and `PersonalityRegistry` automatically load and persist runtime updates to `*.local.json` when present.
 
 ### 5. macOS Background Operation (LaunchAgent)
 Install and manage the optional user-level LaunchAgent (`~/Library/LaunchAgents/com.jarvis.assistant.plist`):
@@ -138,7 +138,7 @@ python run_cli.py service uninstall  # Unload and remove LaunchAgent
 
 ### 6. Phase 4: Native macOS Control & Tool Registry
 Both **J.A.R.V.I.S.** and **FRIDAY** share a schema-validated `ToolRegistry` wired into Ollama's native function calling (`qwen3:8b`):
-- **macOS Automation** (`jarvis/tools/macos.py`): `manage_application`, `open_item`, `system_audio_display`, `get_system_info`, `media_control`, `window_shortcut`, `power_action`, `capture_screenshot`
+- **macOS Automation** (`jarvis/tools/macos.py` & `jarvis/tools/timers.py`): `manage_application` (all `/Applications`, `/System/Applications`, Utilities, CoreServices, subfolders & Spotlight with alias/typo matching + `NSWorkspace` verification), `open_item`, `system_audio_display` (Apple Silicon `DisplayServices` brightness 0–100% + verified volume/mute), `system_connectivity` (Wi-Fi, isolated `IOBluetooth`, AirDrop `DiscoverableMode`, Dark Mode), `manage_timer_alarm` (persistent SQLite timers & alarms with macOS notifications & `Glass.aiff` chimes), `get_system_info`, `media_control`, `window_shortcut`, `power_action`, `capture_screenshot`
 - **File Management** (`jarvis/tools/files.py`): `search_files`, `read_file_content`, `manage_file` (uses Trash via `send2trash`), `organize_downloads`
 - **Browser Automation** (`jarvis/tools/browser.py`): `web_search`, `browser_action` (isolated Playwright profile in `data/browser_profile/`)
 - **Developer Tools** (`jarvis/tools/developer.py`): `open_vscode`, `git_status`, `run_dev_command`, `manage_dev_server`
@@ -199,8 +199,8 @@ The assistant's identity is centralized in `config/identity.json` (defaulting to
 ```json
 {
   "assistant_name": "FRIDAY",
-  "creator": "Akash",
-  "address_user_as": "Sir",
+  "creator": "User",
+  "address_user_as": "Boss",
   "personality": "Professional and witty",
   "voice": "British male",
   "language": "en",
@@ -246,6 +246,29 @@ pytest -v -m "not integration"
 - **Camera, Persistent Captures & Gesture Control (`jarvis/vision/camera.py`, `jarvis/vision/gesture.py`)**: Disabled by default (`camera_enabled=False`, `gesture_enabled=False`, `gesture_cursor_enabled=False`), immediate hardware release on stop, `camera_control` (`start`, `stop`, `status`, `capture` saving to `~/Desktop/JARVIS_photo_*.jpg`), no facial identity recognition, and Apple Vision hand-pose detection (`open_palm`, `closed_fist`, `index_finger`, `pinch`, `two_fingers`) with confidence thresholds, stabilization frames, and cooldowns.
 - **Seamless Mode Switching & Bluetooth Recovery (`jarvis/cli/chat.py`, `jarvis/voice/pipeline.py`)**: Switch between text chat, wake-word standby (`"Hey Jarvis"` / `"Hey Friday"`), and hands-free mode via slash commands (`/voice`, `/standby`, `/hands-free`) or natural language (`"Switch to voice mode"`, `"Switch to hands-free mode"`, `"Switch to text chat"` / `"Exit voice mode"`), with automatic microphone recovery on Bluetooth HFP stalls.
 - **Visual Agents, Memory, Voice & API**: `observe_screen`, `analyze_image_file`, `camera_control`, `camera_observe`, `visual_click_target` (stale-observation & app-change rejection + `CONFIRMATION_REQUIRED`), `remember_visual_observation` (explicit authorization required), owner-verified voice commands, CLI `/see`, `/vision`, `/camera`, `/gesture`, and `/vision/*` + `/vision/events` SSE endpoints.
+
+### 7. Phase 9.1–9.6: Native Desktop Application, Living 3D Entity & Multimodal Chat (`desktop/`)
+- **Desktop Foundation & Graphics (Phases 9.1, 9.15, 9.2):** Tauri 2 + React + TypeScript + Rust desktop app (`desktop/`) managing the local `.venv` Python backend over an authenticated localhost WebSocket/HTTP bridge (`JARVIS_DESKTOP_TOKEN`), bundled with `Info.plist` macOS TCC usage descriptions (Camera, Microphone, Screen Recording, Automation, Bluetooth). Renders the procedural WebGL 2 `AssistantSky` entity & interactive starfield (`desktop/src/graphics/sky/orb.js`) and pauses rendering when minimized or hidden.
+- **Dual Personalities & Real-Time Audio Reactivity (Phases 9.3–9.4):** Continuous ~1.38s 4-stage visual transformation between J.A.R.V.I.S. and FRIDAY without WebGL remounts, immediate TTS queue flush (`personality_seq`), and 31–40 Hz Hann-windowed `rfft` frequency-band analysis (`jarvis/voice/analyzer.py`) with hardware latency alignment and spring-damped shader motion.
+- **Advanced Chat, Attachments & Verified System Controls (Phase 9.6):**
+  - Dual Immersive ↔ Chat UI with ~500ms GPU compositor orb docking, collapsible conversation sidebar (search, pin, archive, rename, delete, Markdown/TXT export, `Cmd+K` / `Cmd+N`, temporary incognito chats), lazy Markdown + KaTeX + syntax-highlighted code blocks with native macOS save dialogs, edit/regenerate controls, and Read Aloud TTS.
+  - Persistent SQLite conversation store (`data/conversations.db`), local attachment extraction (`jarvis/core/attachments.py`: PNG/JPEG/WebP via Vision OCR/`qwen3-vl:4b`, PDF, DOCX, CSV, code files, drag-and-drop, paste, screen & camera snapshots), red/green Power toggle for Text Mode vs. wake-word Voice Standby, and deterministic macOS app, volume, brightness, connectivity, timer, and alarm execution.
+  - *(Phase 8 background proactivity and Phase 9.5 continuous listening remain postponed for future implementation.)*
+- **Launch Desktop App:**
+  ```bash
+  cd desktop && npm install && npm run tauri dev
+  # Or build and open the bundled macOS .app:
+  cd desktop && npm run tauri build -- --bundles app
+  open desktop/src-tauri/target/release/bundle/macos/J.A.R.V.I.S..app
+  # Dev-only Phase 9.15 Material Lab comparison (hidden in normal & prod builds):
+  cd desktop && npm run dev -- --open "/?graphicsTest=1"
+  ```
+- **Regenerate Blender Source, HDRI, GLBs, and Reference Renders (Offline via Blender 5.3.1):**
+  ```bash
+  "/Applications/Blender.app/Contents/MacOS/Blender" --background --factory-startup --python-exit-code 1 --python tools/blender/generate_core.py
+  "/Applications/Blender.app/Contents/MacOS/Blender" --background --factory-startup --python-exit-code 1 --python tools/blender/export_assets.py -- all
+  ```
+- **Rollback:** Switch back to `v0.7.5` anytime via `git checkout v0.7.5`.
 
 ---
 

@@ -36,6 +36,10 @@ class PlatformAdapter(Protocol):
         """Return visible on-screen windows."""
         ...
 
+    def save_text_with_dialog(self, suggested_filename: str, content: str) -> Optional[str]:
+        """Prompt user with a native OS save dialog and write text content cleanly."""
+        ...
+
 
 class MacOSPlatformAdapter:
     """macOS implementation backed by Quartz, Vision, AVFoundation, and AppleScript."""
@@ -64,13 +68,31 @@ class MacOSPlatformAdapter:
         except Exception:
             pass
         try:
+            import threading
             import AVFoundation
 
-            # AVAuthorizationStatusAuthorized == 3
-            status = AVFoundation.AVCaptureDevice.authorizationStatusForMediaType_(
-                AVFoundation.AVMediaTypeVideo
+            # AVAuthorizationStatus: 0 = NotDetermined, 1 = Restricted, 2 = Denied, 3 = Authorized
+            status = int(
+                AVFoundation.AVCaptureDevice.authorizationStatusForMediaType_(
+                    AVFoundation.AVMediaTypeVideo
+                )
             )
-            perms["camera"] = int(status) == 3
+            if status == 0:
+                done = threading.Event()
+                granted_box = [False]
+
+                def _handler(granted: bool) -> None:
+                    granted_box[0] = bool(granted)
+                    done.set()
+
+                AVFoundation.AVCaptureDevice.requestAccessForMediaType_completionHandler_(
+                    AVFoundation.AVMediaTypeVideo,
+                    _handler,
+                )
+                done.wait(timeout=15.0)
+                perms["camera"] = bool(granted_box[0])
+            else:
+                perms["camera"] = status == 3
         except Exception:
             pass
         try:
@@ -173,6 +195,29 @@ class MacOSPlatformAdapter:
         return windows
 
     @staticmethod
+    def save_text_with_dialog(suggested_filename: str, content: str) -> Optional[str]:
+        """Open native macOS NSSavePanel via osascript and write text to the chosen path."""
+        import re
+        import subprocess
+        from pathlib import Path
+
+        safe_default = re.sub(r"[^a-zA-Z0-9._-]+", "_", suggested_filename).strip("_") or "snippet.txt"
+        script = (
+            f'set chosenFile to choose file name with prompt "Save file as" default name "{safe_default}"\n'
+            'return POSIX path of chosenFile'
+        )
+        proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            return None
+        chosen = proc.stdout.strip()
+        if not chosen:
+            return None
+        dest = Path(chosen)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(content, encoding="utf-8")
+        return str(dest)
+
+    @staticmethod
     def image_to_screen_coords(
         norm_x: float,
         norm_y: float,
@@ -208,6 +253,9 @@ class FuturePlatformAdapter:
 
     def list_windows(self) -> List[Dict[str, Any]]:
         return []
+
+    def save_text_with_dialog(self, suggested_filename: str, content: str) -> Optional[str]:
+        return None
 
 
 def get_platform_adapter() -> PlatformAdapter:

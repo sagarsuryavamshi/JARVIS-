@@ -15,6 +15,8 @@ import numpy as np
 from jarvis.config import Settings
 from jarvis.core.engine import JarvisEngine
 from jarvis.personality.registry import PersonalityProfile
+from jarvis.personality.switching import detect_personality_switch
+from jarvis.voice.analyzer import AudioAnalysisFrame, RealtimeAudioAnalyzer
 from jarvis.voice.audio import (
     AudioDeviceError,
     InterruptibleAudioPlayer,
@@ -38,6 +40,8 @@ logger = logging.getLogger("jarvis.voice.pipeline")
 
 StateCallback = Callable[[VoiceState, str], None]
 TranscriptCallback = Callable[[str, str], None]
+AudioLevelCallback = Callable[[float, float, float], None]
+AudioMetricsCallback = Callable[[AudioAnalysisFrame, float], None]
 
 _PUNCT_STRIP_RE = re.compile(r"[^\w\s]")
 
@@ -143,6 +147,9 @@ class VoicePipeline:
         speaker_verifier: Optional[SpeakerVerifier] = None,
         on_state_change: Optional[StateCallback] = None,
         on_transcript: Optional[TranscriptCallback] = None,
+        on_audio_level: Optional[AudioLevelCallback] = None,
+        on_audio_metrics: Optional[AudioMetricsCallback] = None,
+        session_id_resolver: Optional[Callable[[], str]] = None,
     ) -> None:
         self.engine = engine
         self.settings = settings or engine.settings
@@ -202,11 +209,29 @@ class VoicePipeline:
         self._state = VoiceState.IDLE
         self._on_state_change = on_state_change
         self._on_transcript = on_transcript
+        self._on_audio_level = on_audio_level
+        self._on_audio_metrics = on_audio_metrics
+        self._session_id_resolver = session_id_resolver
+        self._mic_analyzer = RealtimeAudioAnalyzer()
+        self._last_mic_emit_at: float = 0.0
+        self._last_mic_nonzero: bool = False
+        self._last_playback_emit_at: float = 0.0
+        if hasattr(self.player, "profile_key"):
+            self.player.profile_key = profile.id
+        if hasattr(self.player, "on_playback_metrics") and (
+            self._on_audio_metrics is not None or self._on_audio_level is not None
+        ):
+            self.player.on_playback_metrics = self._handle_playback_metrics
+        elif self._on_audio_level is not None and hasattr(self.player, "on_playback_level"):
+            self.player.on_playback_level = self._handle_playback_level
         self._stop_requested = False
         self._muted = False
         self._hands_free_mode = bool(self.settings.hands_free_mode)
         self._turn_interrupted = False
         self._pending_wake_switch: Optional[WakeWordMatch] = None
+        self._switch_generation: int = 0
+        self._active_sentence_queue: Optional[asyncio.Queue] = None
+        self._active_audio_queue: Optional[thread_queue.Queue] = None
 
     @property
     def state(self) -> VoiceState:
@@ -239,12 +264,132 @@ class VoicePipeline:
         if muted:
             self.player.stop()
             self.mic.flush()
+            self._reset_audio_levels()
             self._set_state(VoiceState.MUTED, "Microphone muted")
         elif self._state == VoiceState.MUTED:
             self._set_state(VoiceState.STANDBY, "Standby")
 
+    def _emit_audio_metrics(self, frame: AudioAnalysisFrame, playback_delay_s: float = 0.0) -> None:
+        if self._on_audio_metrics is not None:
+            try:
+                self._on_audio_metrics(frame, playback_delay_s)
+            except Exception as exc:
+                logger.debug("Audio metrics callback error: %s", exc)
+        if self._on_audio_level is not None:
+            mic_lvl = frame.rms if frame.source == "mic" else 0.0
+            play_lvl = frame.rms if frame.source == "tts" else 0.0
+            try:
+                self._on_audio_level(mic_lvl, play_lvl, frame.brightness)
+            except Exception as exc:
+                logger.debug("Audio level callback error: %s", exc)
+
+    def _emit_audio_level(self, mic_lvl: float, playback_lvl: float, brightness: float = 0.0) -> None:
+        src = "mic" if mic_lvl > 0.0 else ("tts" if playback_lvl > 0.0 else "idle")
+        rms = mic_lvl if mic_lvl > 0.0 else playback_lvl
+        self._emit_audio_metrics(
+            AudioAnalysisFrame(
+                rms=rms,
+                peak=rms,
+                low=rms * 0.75,
+                mid=rms * 0.85,
+                high=brightness,
+                brightness=brightness,
+                speech_activity=1.0 if rms > 0.0 else 0.0,
+                source=src,
+                profile_key="user" if src == "mic" else self.engine.active_personality.id,
+                timestamp=time.monotonic(),
+            ),
+            0.0,
+        )
+
+    def _reset_audio_levels(self) -> None:
+        self._last_mic_nonzero = False
+        self._mic_analyzer.reset()
+        reset_fn = getattr(self.player, "reset_analyzer", None)
+        if callable(reset_fn):
+            reset_fn()
+        self._emit_audio_metrics(
+            AudioAnalysisFrame(
+                source="idle",
+                profile_key=self.engine.active_personality.id,
+                timestamp=time.monotonic(),
+            ),
+            0.0,
+        )
+
+    def _handle_playback_metrics(self, frame: AudioAnalysisFrame, stream_latency_s: float = 0.0) -> None:
+        if self._on_audio_metrics is None and self._on_audio_level is None:
+            return
+        if frame.is_silent():
+            self._emit_audio_metrics(frame, 0.0)
+            return
+        if self._state != VoiceState.SPEAKING or self._muted or self._stop_requested:
+            return
+        now = time.monotonic()
+        if (now - self._last_playback_emit_at) < 0.024:
+            return
+        self._last_playback_emit_at = now
+        self._emit_audio_metrics(frame, stream_latency_s)
+
+    def _handle_playback_level(self, level: float, brightness: float) -> None:
+        if self._on_audio_level is None and self._on_audio_metrics is None:
+            return
+        if level <= 0.0:
+            self._emit_audio_level(0.0, 0.0, 0.0)
+            return
+        if self._state != VoiceState.SPEAKING or self._muted or self._stop_requested:
+            return
+        now = time.monotonic()
+        if (now - self._last_playback_emit_at) < 0.024:
+            return
+        self._last_playback_emit_at = now
+        self._emit_audio_level(0.0, level, brightness)
+
+    def _emit_mic_frame_level(
+        self,
+        frame: np.ndarray,
+        *,
+        speech_prob: Optional[float] = None,
+        in_speech: bool = False,
+    ) -> None:
+        if (
+            (self._on_audio_metrics is None and self._on_audio_level is None)
+            or self._muted
+            or self._stop_requested
+            or self.player.is_playing
+            or self._state not in (VoiceState.LISTENING, VoiceState.ACTIVATED)
+        ):
+            return
+        now = time.monotonic()
+        if (now - self._last_mic_emit_at) < 0.024:
+            return
+        metrics = self._mic_analyzer.analyze_frame(
+            frame,
+            self.settings.voice_sample_rate,
+            source="mic",
+            profile_key="user",
+            vad_prob=speech_prob,
+            in_speech=in_speech,
+            now=now,
+        )
+        if metrics.is_silent():
+            if self._last_mic_nonzero:
+                self._last_mic_nonzero = False
+                self._last_mic_emit_at = now
+                self._emit_audio_metrics(metrics, 0.0)
+            return
+        self._last_mic_nonzero = True
+        self._last_mic_emit_at = now
+        self._emit_audio_metrics(metrics, 0.0)
+
     def _set_state(self, state: VoiceState, detail: str = "") -> None:
+        prev = self._state
         self._state = state
+        if prev in (VoiceState.LISTENING, VoiceState.SPEAKING) and state not in (
+            VoiceState.LISTENING,
+            VoiceState.SPEAKING,
+        ):
+            self._reset_audio_levels()
         if self._on_state_change is not None:
             try:
                 self._on_state_change(state, detail)
@@ -262,12 +407,14 @@ class VoicePipeline:
         """Stop the voice loop and any active playback."""
         self._stop_requested = True
         self.player.stop()
+        self._reset_audio_levels()
 
     def interrupt_speaking(self) -> None:
         """Interrupt the current task or spoken response and return to listening."""
         logger.info("Interruption requested.")
         self._turn_interrupted = True
         self.player.stop()
+        self._reset_audio_levels()
 
     async def _watch_shift_interrupt(self) -> None:
         """Watch for a Shift-key rising edge during THINKING or SPEAKING."""
@@ -294,6 +441,8 @@ class VoicePipeline:
         )
         self.tts.macos_fallback_voice = resolved.macos_fallback_voice
         self.stt.language = "en" if resolved.language.startswith("en") else resolved.language
+        if hasattr(self.player, "profile_key"):
+            self.player.profile_key = resolved.id
         return resolved
 
     async def warmup(self, load_kws: bool = False) -> None:
@@ -313,12 +462,44 @@ class VoicePipeline:
         )
 
     async def switch_personality(self, personality_id: str) -> PersonalityProfile:
-        """Safely cancel ongoing speech and switch to the requested personality."""
+        """Safely cancel ongoing/queued speech and switch to the requested personality."""
+        current_id = self.engine.active_personality.id
+        target_id = personality_id.strip().lower()
+        if current_id == target_id:
+            return self.engine.active_personality
+
+        self._switch_generation += 1
+        self._turn_interrupted = True
         self.player.stop()
+        self._reset_audio_levels()
+        self._drain_speech_queues()
+
         self._set_state(VoiceState.SWITCHING, f"Switching to {personality_id}...")
         profile = await self.engine.switch_personality(personality_id)
         self._sync_personality_to_voice(profile)
         return profile
+
+    def _drain_speech_queues(self) -> None:
+        if self._active_audio_queue is not None:
+            while not self._active_audio_queue.empty():
+                try:
+                    self._active_audio_queue.get_nowait()
+                except thread_queue.Empty:
+                    break
+            try:
+                self._active_audio_queue.put_nowait(None)
+            except thread_queue.Full:
+                pass
+        if self._active_sentence_queue is not None:
+            while not self._active_sentence_queue.empty():
+                try:
+                    self._active_sentence_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+            try:
+                self._active_sentence_queue.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
 
     async def _speak_short(self, text: str) -> None:
         """Speak a short greeting or acknowledgment cleanly."""
@@ -393,7 +574,14 @@ class VoicePipeline:
             if (time.monotonic() - self.player.last_stopped_at) < echo_guard_s:
                 continue
 
-            is_speech = self.vad.is_speech(frame, threshold=self.settings.vad_threshold)
+            if hasattr(self.vad, "speech_probability") and callable(getattr(self.vad, "speech_probability")):
+                speech_prob = float(self.vad.speech_probability(frame))
+                is_speech = speech_prob >= self.settings.vad_threshold
+            else:
+                is_speech = bool(self.vad.is_speech(frame, threshold=self.settings.vad_threshold))
+                speech_prob = 1.0 if is_speech else 0.0
+
+            self._emit_mic_frame_level(frame, speech_prob=speech_prob, in_speech=in_speech)
 
             if not in_speech:
                 pre_buffer.append(frame)
@@ -500,6 +688,7 @@ class VoicePipeline:
     async def respond_and_speak(self, transcript: str, session_id: str) -> str:
         """Stream LLM response into sentence-level TTS with continuous flow and interruption."""
         profile = self._sync_personality_to_voice()
+        turn_gen = self._switch_generation
         self.player.reset()
         self._turn_interrupted = False
         self._set_state(VoiceState.THINKING, f"{profile.assistant_name} thinking...")
@@ -510,6 +699,8 @@ class VoicePipeline:
         audio_queue: thread_queue.Queue[Optional[Tuple[np.ndarray, int]]] = thread_queue.Queue(
             maxsize=8
         )
+        self._active_sentence_queue = sentence_queue
+        self._active_audio_queue = audio_queue
         full_visible_reply: list[str] = []
         interrupted = False
 
@@ -619,47 +810,31 @@ class VoicePipeline:
             if not synth_task.done():
                 synth_task.cancel()
         await asyncio.gather(producer_task, synth_task, return_exceptions=True)
+        if self._active_sentence_queue is sentence_queue:
+            self._active_sentence_queue = None
+        if self._active_audio_queue is audio_queue:
+            self._active_audio_queue = None
         self.mic.flush()
 
+        # Re-read active profile in case engine switched mid-turn; suppress stale transcripts after switch
         reply_text = "".join(full_visible_reply).strip()
-        if reply_text:
-            self._emit_transcript(profile.assistant_name, reply_text)
+        if reply_text and self._switch_generation == turn_gen:
+            self._emit_transcript(self.engine.active_personality.assistant_name, reply_text)
         return reply_text
 
     def _detect_inline_personality_switch(
         self,
         transcript: str,
     ) -> Optional[Tuple[PersonalityProfile, str]]:
-        """Check if a spoken transcript starts with or contains a personality wake phrase."""
-        norm = _normalize_command(transcript)
-        if not norm:
+        """Check if a spoken transcript starts with a switch/wake command or mid-sentence wake phrase."""
+        match = detect_personality_switch(
+            transcript,
+            self.engine.personalities.list_personalities(include_disabled=False),
+            allow_mid_sentence_wake=True,
+        )
+        if match is None:
             return None
-
-        # Collect (wake_norm, profile) sorted longest-first so multi-word phrases match first
-        candidates = []
-        for profile in self.engine.personalities.list_personalities(include_disabled=False):
-            for wp in profile.all_wake_phrases():
-                wake_norm = _normalize_command(wp)
-                if wake_norm:
-                    candidates.append((wake_norm, profile))
-        candidates.sort(key=lambda item: len(item[0]), reverse=True)
-
-        # 1. Exact or prefix match (e.g., "Hey Friday, let's begin")
-        for wake_norm, profile in candidates:
-            if norm == wake_norm:
-                return profile, ""
-            if norm.startswith(wake_norm + " "):
-                words_in_wake = len(wake_norm.split())
-                remainder = " ".join(transcript.split()[words_in_wake:]).lstrip(" ,.:;-")
-                return profile, remainder
-
-        # 2. Mid-sentence match for multi-word wake phrases (e.g., "Please wake up Jarvis, ...")
-        padded = f" {norm} "
-        for wake_norm, profile in candidates:
-            if len(wake_norm.split()) >= 2 and f" {wake_norm} " in padded:
-                return profile, transcript.strip()
-
-        return None
+        return match.profile, match.remainder
 
     async def _wait_for_wake_word(self) -> Optional[WakeWordMatch]:
         """Low-CPU standby loop: Sherpa-ONNX KWS primary + VAD-gated short-burst check."""
@@ -876,6 +1051,16 @@ class VoicePipeline:
         session = await self.engine.sessions.get_or_create_session(session_id)
         self._ensure_voice_session_context(session)
 
+        def _current_session_id() -> str:
+            if self._session_id_resolver is not None:
+                try:
+                    resolved_sid = self._session_id_resolver()
+                    if resolved_sid:
+                        return resolved_sid
+                except Exception:
+                    pass
+            return session.session_id
+
         try:
             await self.warmup(load_kws=True)
             await self.mic.start()
@@ -906,7 +1091,7 @@ class VoicePipeline:
 
                     if match.pre_captured_command:
                         self._emit_transcript("You", match.pre_captured_command)
-                        await self.respond_and_speak(match.pre_captured_command, session.session_id)
+                        await self.respond_and_speak(match.pre_captured_command, _current_session_id())
                         immediate_audio = None
                     else:
                         # Check briefly (~0.65s) if the user is already speaking an immediate command
@@ -1124,7 +1309,7 @@ class VoicePipeline:
                             continue
                         transcript = remainder
 
-                    await self.respond_and_speak(transcript, session.session_id)
+                    await self.respond_and_speak(transcript, _current_session_id())
 
         except AudioDeviceError as exc:
             self._set_state(VoiceState.ERROR, str(exc))

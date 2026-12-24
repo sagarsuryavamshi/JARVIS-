@@ -209,3 +209,24 @@ class SessionManager:
         """Delete a session completely."""
         async with self._lock:
             return self._sessions.pop(session_id, None) is not None
+
+    async def hydrate_session(
+        self,
+        session_id: str,
+        history_turns: List[Dict[str, str]],
+    ) -> Session:
+        """Populate an active session's in-memory context from persisted conversation turns."""
+        async with self._lock:
+            self._prune_expired_unlocked()
+            session = self._sessions.get(session_id)
+            if session is None:
+                self._evict_if_full_unlocked()
+                session = Session(session_id=session_id)
+                self._sessions[session_id] = session
+            session.messages = [
+                Message(role=t["role"], content=t["content"])
+                for t in history_turns
+                if t.get("role") in ("user", "assistant") and isinstance(t.get("content"), str)
+            ]
+            session.touch()
+            return session

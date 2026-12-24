@@ -86,9 +86,24 @@ models/
 *.safetensors
 
 # Private user configurations & sensitive logs
+config/identity.local.json
+config/personalities.local.json
+config/*.local.json
 config/music_library.json
 docs/
 logs/
 *.log
 *.jsonl
 audit.jsonl
+Jarvis-Motion-Kit/
+
+# Phase 9: Tauri desktop build artifacts (preserve lockfiles)
+desktop/node_modules/
+desktop/dist/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+
+# Phase 9.15: Blender backup files & reference renders kept out of runtime bundle
+*.blend1
+*.blend2
+art/blender/*.blend1

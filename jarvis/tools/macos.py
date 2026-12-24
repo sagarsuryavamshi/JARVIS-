@@ -3,20 +3,400 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import json
 import os
+import platform
+import plistlib
+import re
 import shutil
 import subprocess
+import sys
+import time
 import urllib.parse
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Literal, Optional
+from typing import Dict, List, Literal, Optional, Sequence, Tuple
 
 import psutil
 from pydantic import BaseModel, Field
 
 from jarvis.tools.registry import ToolContext, ToolDefinition, ToolResult
 from jarvis.tools.security import BlockedActionError, RiskLevel, validate_path
+
+
+@dataclass(frozen=True)
+class InstalledApp:
+    """Metadata describing a locally installed desktop application bundle."""
+
+    name: str
+    path: Path
+    bundle_id: str = ""
+    display_name: str = ""
+    bundle_name: str = ""
+    priority: int = 0
+
+
+_APP_CACHE: List[InstalledApp] = []
+_APP_CACHE_TS: float = 0.0
+_APP_CACHE_TTL_SECONDS = 30.0
+_SPOTLIGHT_DONE = False
+
+_APP_ALIAS_MAP: Dict[str, List[str]] = {
+    "vscode": ["Visual Studio Code"],
+    "vs code": ["Visual Studio Code"],
+    "code": ["Visual Studio Code"],
+    "visual studio": ["Visual Studio Code"],
+    "chrome": ["Google Chrome"],
+    "google corom": ["Google Chrome"],
+    "corom": ["Google Chrome"],
+    "settings": ["System Settings"],
+    "system settings": ["System Settings"],
+    "system preferences": ["System Settings"],
+    "preferences": ["System Settings"],
+    "app store": ["App Store"],
+    "appstore": ["App Store"],
+    "apple store": ["App Store"],
+    "mac app store": ["App Store"],
+    "notes": ["Notes"],
+    "nodes": ["Notes"],
+    "apple notes": ["Notes"],
+    "music": ["Music"],
+    "apple music": ["Music"],
+    "itunes": ["Music"],
+    "messages": ["Messages"],
+    "imessage": ["Messages"],
+    "finder": ["Finder"],
+    "terminal": ["Terminal"],
+    "iterm": ["iTerm", "iTerm2"],
+    "iterm2": ["iTerm", "iTerm2"],
+    "activity monitor": ["Activity Monitor"],
+    "task manager": ["Activity Monitor"],
+    "photo booth": ["Photo Booth"],
+    "photobooth": ["Photo Booth"],
+    "quicktime": ["QuickTime Player"],
+    "quick time": ["QuickTime Player"],
+    "calc": ["Calculator"],
+    "calculator": ["Calculator"],
+    "calendar": ["Calendar"],
+    "mail": ["Mail"],
+    "maps": ["Maps"],
+    "photos": ["Photos"],
+    "preview": ["Preview"],
+    "safari": ["Safari"],
+    "reminders": ["Reminders"],
+    "shortcuts": ["Shortcuts"],
+    "facetime": ["FaceTime"],
+    "freeform": ["Freeform"],
+    "passwords": ["Passwords"],
+    "textedit": ["TextEdit"],
+    "text edit": ["TextEdit"],
+    "garageband": ["GarageBand"],
+    "imovie": ["iMovie"],
+    "keynote": ["Keynote", "Keynote Creator Studio"],
+    "numbers": ["Numbers", "Numbers Creator Studio"],
+    "pages": ["Pages", "Pages Creator Studio"],
+    "spotify": ["Spotify"],
+    "sportify": ["Spotify"],
+    "antigravity": ["Antigravity", "Antigravity IDE"],
+    "antigravity ide": ["Antigravity IDE", "Antigravity"],
+    "android studio": ["Android Studio"],
+    "blender": ["Blender"],
+    "docker": ["Docker"],
+    "vlc": ["VLC"],
+    "claude": ["Claude"],
+    "chatgpt": ["ChatGPT"],
+    "ollama": ["Ollama"],
+    "cisco packet tracer": ["Cisco Packet Tracer", "Cisco Packet Tracer 9.0.1"],
+    "packet tracer": ["Cisco Packet Tracer", "Cisco Packet Tracer 9.0.1"],
+    "whatsapp": ["WhatsApp"],
+    "telegram": ["Telegram"],
+    "discord": ["Discord"],
+    "slack": ["Slack"],
+    "zoom": ["zoom.us", "Zoom"],
+    "obsidian": ["Obsidian"],
+    "notion": ["Notion"],
+    "word": ["Microsoft Word"],
+    "excel": ["Microsoft Excel"],
+    "powerpoint": ["Microsoft PowerPoint"],
+}
+
+_NOISE_WRAPPER_RE = re.compile(
+    r"^(?:the|my|an?)\s+|\s+(?:app|application|program|software)$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_app_key(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", text.lower())
+
+
+def _clean_app_query(query: str) -> str:
+    cleaned = query.strip().strip("\"'`.,!?")
+    cleaned = re.sub(
+        r"\s+(?:for me|on my mac(?:book)?|in my laptop|please|now)$",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    ).strip()
+    for _ in range(2):
+        nxt = _NOISE_WRAPPER_RE.sub("", cleaned).strip()
+        if nxt == cleaned:
+            break
+        cleaned = nxt
+    return cleaned
+
+
+def _read_app_metadata(bundle_path: Path, *, priority: int = 0) -> Optional[InstalledApp]:
+    if not bundle_path.is_dir() or bundle_path.suffix.lower() != ".app":
+        return None
+    if bundle_path.name == "SettingsPlaceholder.app":
+        return None
+    stem = bundle_path.stem
+    bundle_id = ""
+    display_name = ""
+    bundle_name = ""
+    plist_path = bundle_path / "Contents" / "Info.plist"
+    if plist_path.is_file():
+        try:
+            info = plistlib.loads(plist_path.read_bytes())
+            if isinstance(info, dict):
+                bundle_id = str(info.get("CFBundleIdentifier") or "")
+                display_name = str(info.get("CFBundleDisplayName") or "")
+                bundle_name = str(info.get("CFBundleName") or "")
+        except Exception:
+            pass
+    return InstalledApp(
+        name=stem,
+        path=bundle_path,
+        bundle_id=bundle_id,
+        display_name=display_name,
+        bundle_name=bundle_name,
+        priority=priority,
+    )
+
+
+def _is_ignored_spotlight_app(path_str: str) -> bool:
+    low = path_str.lower()
+    if ".app/contents/" in low:
+        return True
+    if any(seg in low for seg in ("/target/", "/node_modules/", "/.venv/", "/privateframeworks/")):
+        return True
+    if path_str.endswith("SettingsPlaceholder.app"):
+        return True
+    if "/system/library/coreservices/" in low:
+        if not (
+            path_str == "/System/Library/CoreServices/Finder.app"
+            or "/system/library/coreservices/applications/" in low
+        ):
+            return True
+    return False
+
+
+def _scan_macos_apps(*, include_spotlight: bool = False) -> List[InstalledApp]:
+    if platform.system() != "Darwin":
+        return []
+
+    found_by_path: Dict[Path, InstalledApp] = {}
+
+    def _add(p: Path, prio: int) -> None:
+        resolved = p
+        if resolved in found_by_path:
+            return
+        meta = _read_app_metadata(resolved, priority=prio)
+        if meta is not None:
+            found_by_path[resolved] = meta
+
+    root_specs: List[Tuple[Path, int, bool]] = [
+        (Path("/Applications"), 10, True),
+        (Path("/System/Applications"), 10, True),
+        (Path("/System/Applications/Utilities"), 8, False),
+        (Path("/Applications/Utilities"), 8, False),
+        (Path.home() / "Applications", 9, True),
+        (Path("/System/Library/CoreServices/Applications"), 6, False),
+    ]
+    finder_path = Path("/System/Library/CoreServices/Finder.app")
+    if finder_path.is_dir():
+        _add(finder_path, 9)
+
+    for root, prio, recurse_one_level in root_specs:
+        if not root.is_dir():
+            continue
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.suffix.lower() == ".app" and entry.is_dir():
+                _add(entry, prio)
+            elif recurse_one_level and entry.is_dir() and not entry.name.startswith("."):
+                try:
+                    for sub in entry.iterdir():
+                        if sub.suffix.lower() == ".app" and sub.is_dir():
+                            _add(sub, prio - 1)
+                except OSError:
+                    continue
+
+    if include_spotlight:
+        try:
+            md = subprocess.run(
+                ["mdfind", "kMDItemContentType == 'com.apple.application-bundle'"],
+                capture_output=True,
+                text=True,
+                timeout=4.0,
+                check=False,
+            )
+            if md.returncode == 0:
+                for line in md.stdout.splitlines():
+                    p_str = line.strip()
+                    if not p_str or _is_ignored_spotlight_app(p_str):
+                        continue
+                    _add(Path(p_str), 3)
+        except Exception:
+            pass
+
+    return sorted(found_by_path.values(), key=lambda a: (-a.priority, a.name.lower()))
+
+
+def discover_installed_apps(*, force_refresh: bool = False, include_spotlight: bool = False) -> List[InstalledApp]:
+    """Return cached list of installed macOS `.app` bundles."""
+    global _APP_CACHE, _APP_CACHE_TS, _SPOTLIGHT_DONE
+    now = time.monotonic()
+    stale = force_refresh or not _APP_CACHE or (now - _APP_CACHE_TS) > _APP_CACHE_TTL_SECONDS
+    need_spotlight = include_spotlight and not _SPOTLIGHT_DONE
+    if stale or need_spotlight:
+        _APP_CACHE = _scan_macos_apps(include_spotlight=include_spotlight or _SPOTLIGHT_DONE)
+        _APP_CACHE_TS = now
+        if include_spotlight:
+            _SPOTLIGHT_DONE = True
+    return list(_APP_CACHE)
+
+
+def _candidate_labels(app: InstalledApp) -> List[str]:
+    labels = [app.name]
+    if app.display_name and app.display_name not in labels:
+        labels.append(app.display_name)
+    if app.bundle_name and app.bundle_name not in labels:
+        labels.append(app.bundle_name)
+    return labels
+
+
+def _match_apps_score(query_terms: Sequence[str], app: InstalledApp, *, allow_fuzzy: bool, min_fuzzy: float) -> float:
+    best = 0.0
+    for raw_q in query_terms:
+        q_low = raw_q.lower().strip()
+        q_norm = _normalize_app_key(raw_q)
+        if not q_norm:
+            continue
+        for idx, label in enumerate(_candidate_labels(app)):
+            l_low = label.lower().strip()
+            l_norm = _normalize_app_key(label)
+            label_bias = 0.0 if idx == 0 else -0.005
+            if q_low == l_low:
+                best = max(best, 1.0 + label_bias)
+            elif q_norm == l_norm:
+                best = max(best, 0.98 + label_bias)
+            elif l_low.startswith(q_low + " ") or l_low.startswith(q_low + "."):
+                best = max(best, 0.94 + label_bias)
+            elif q_low in l_low and len(q_norm) >= 4:
+                best = max(best, 0.89 + label_bias)
+            elif allow_fuzzy and len(q_norm) >= 4 and len(l_norm) >= 4:
+                ratio = difflib.SequenceMatcher(None, q_norm, l_norm).ratio()
+                if ratio >= min_fuzzy:
+                    best = max(best, ratio * 0.86 + label_bias)
+    if best > 0.0:
+        # Slight preference for higher-priority / non-versioned primary bundles
+        best += min(0.02, max(0, app.priority) * 0.002)
+    return best
+
+
+def resolve_macos_app(
+    query: str,
+    *,
+    allow_fuzzy: bool = True,
+    refresh_on_miss: bool = True,
+    explicit_app_hint: bool = False,
+) -> Optional[InstalledApp]:
+    """Resolve a spoken or typed application name to an installed macOS `.app` bundle."""
+    cleaned = _clean_app_query(query)
+    if not cleaned:
+        return None
+
+    low = cleaned.lower()
+    search_terms: List[str] = [cleaned]
+    if low in _APP_ALIAS_MAP:
+        search_terms.extend(_APP_ALIAS_MAP[low])
+    else:
+        norm = _normalize_app_key(cleaned)
+        for alias_k, targets in _APP_ALIAS_MAP.items():
+            if _normalize_app_key(alias_k) == norm:
+                search_terms.extend(targets)
+
+    min_fuzzy = 0.78 if explicit_app_hint else 0.82
+
+    def _pick(apps: List[InstalledApp]) -> Optional[InstalledApp]:
+        best_app: Optional[InstalledApp] = None
+        best_score = 0.0
+        for app in apps:
+            score = _match_apps_score(search_terms, app, allow_fuzzy=allow_fuzzy, min_fuzzy=min_fuzzy)
+            if score > best_score:
+                best_score = score
+                best_app = app
+        return best_app
+
+    apps = discover_installed_apps()
+    match = _pick(apps)
+    if match is None and refresh_on_miss:
+        apps = discover_installed_apps(force_refresh=True, include_spotlight=True)
+        match = _pick(apps)
+    return match
+
+
+def suggest_macos_apps(query: str, limit: int = 3) -> List[str]:
+    """Return closest installed macOS application names for error hints."""
+    cleaned = _clean_app_query(query)
+    if not cleaned:
+        return []
+    q_norm = _normalize_app_key(cleaned)
+    scored: List[Tuple[float, str]] = []
+    for app in discover_installed_apps():
+        l_norm = _normalize_app_key(app.name)
+        if not l_norm:
+            continue
+        ratio = difflib.SequenceMatcher(None, q_norm, l_norm).ratio()
+        if q_norm and (q_norm in l_norm or ratio >= 0.45):
+            scored.append((ratio, app.name))
+    scored.sort(key=lambda pair: (-pair[0], pair[1].lower()))
+    return [name for _, name in scored[:limit]]
+
+
+def _is_app_running_native(app: Optional[InstalledApp], fallback_name: str) -> Optional[bool]:
+    """Check running applications using AppKit NSWorkspace (zero AppleEvents permission needed)."""
+    try:
+        from AppKit import NSWorkspace
+    except Exception:
+        return None
+    try:
+        running = NSWorkspace.sharedWorkspace().runningApplications()
+        target_bid = app.bundle_id if app else ""
+        target_path = str(app.path) if app else ""
+        target_names = {_normalize_app_key(fallback_name)}
+        if app is not None:
+            for lbl in _candidate_labels(app):
+                target_names.add(_normalize_app_key(lbl))
+        for proc in running:
+            if target_bid and proc.bundleIdentifier() == target_bid:
+                return True
+            b_url = proc.bundleURL()
+            if target_path and b_url is not None and str(b_url.path()) == target_path:
+                return True
+            loc = proc.localizedName()
+            if loc and _normalize_app_key(str(loc)) in target_names:
+                return True
+        return False
+    except Exception:
+        return None
 
 
 async def _run_exec(cmd: List[str], timeout: float = 15.0) -> subprocess.CompletedProcess:
@@ -53,7 +433,7 @@ def _format_macos_perm_hint(stderr: str) -> str:
 
 
 class ManageAppArgs(BaseModel):
-    action: Literal["open", "close", "switch", "minimize", "list"]
+    action: Literal["open", "close", "switch", "minimize", "list", "list_installed"]
     app_name: Optional[str] = Field(default=None, max_length=100)
 
 
@@ -63,7 +443,18 @@ class OpenItemArgs(BaseModel):
 
 
 class SystemAudioDisplayArgs(BaseModel):
-    action: Literal["get_volume", "set_volume", "mute", "unmute", "brightness_up", "brightness_down"]
+    action: Literal[
+        "get_volume",
+        "set_volume",
+        "volume_up",
+        "volume_down",
+        "mute",
+        "unmute",
+        "get_brightness",
+        "set_brightness",
+        "brightness_up",
+        "brightness_down",
+    ]
     level: Optional[int] = Field(default=None, ge=0, le=100)
 
 
@@ -92,6 +483,11 @@ class ScreenshotArgs(BaseModel):
     directory: Optional[str] = Field(default=None, max_length=300)
 
 
+class SystemConnectivityArgs(BaseModel):
+    feature: Literal["wifi", "bluetooth", "airdrop", "dark_mode"]
+    action: Literal["on", "off", "status", "everyone", "contacts_only"] = "status"
+
+
 # --- Handlers ---
 
 
@@ -109,26 +505,81 @@ async def _handle_manage_app(args: ManageAppArgs, ctx: ToolContext) -> ToolResul
             data={"apps": apps},
         )
 
+    if args.action == "list_installed":
+        installed = await asyncio.to_thread(discover_installed_apps)
+        names = sorted({app.name for app in installed}, key=str.lower)
+        return ToolResult(
+            success=True,
+            verified=True,
+            output=f"Installed macOS applications ({len(names)}): {', '.join(names[:80])}"
+            + (" ..." if len(names) > 80 else ""),
+            data={"apps": names, "count": len(names)},
+        )
+
     if not args.app_name or not args.app_name.strip():
         return ToolResult(success=False, verified=False, output="app_name is required.", error="Missing app_name")
 
-    app_name = args.app_name.strip().replace('"', "")
+    raw_name = args.app_name.strip().replace('"', "")
+    resolved_app = await asyncio.to_thread(resolve_macos_app, raw_name)
+    app_name = resolved_app.name if resolved_app is not None else _clean_app_query(raw_name) or raw_name
+
     if args.action == "open":
-        res = await _run_exec(["open", "-a", app_name])
+        if resolved_app is not None:
+            res = await _run_exec(["open", str(resolved_app.path)])
+            if res.returncode != 0 and resolved_app.bundle_id:
+                res = await _run_exec(["open", "-b", resolved_app.bundle_id])
+            if res.returncode != 0:
+                res = await _run_exec(["open", "-a", resolved_app.name])
+        else:
+            res = await _run_exec(["open", "-a", app_name])
+
         if res.returncode != 0:
-            return ToolResult(success=False, verified=False, output=f"Could not open {app_name}: {res.stderr.strip()}", error=res.stderr)
-        await asyncio.sleep(0.4)
-        chk = await _run_applescript(f'application "{app_name}" is running')
-        running = "true" in chk.stdout.lower()
+            suggestions = await asyncio.to_thread(suggest_macos_apps, raw_name)
+            hint = f" Did you mean: {', '.join(suggestions)}?" if suggestions else ""
+            err_msg = res.stderr.strip() or f"Application '{raw_name}' was not found on this Mac."
+            return ToolResult(
+                success=False,
+                verified=False,
+                output=f"Could not open {raw_name}: {err_msg}.{hint}".replace("..", "."),
+                error=err_msg,
+                data={"app_name": raw_name, "suggestions": suggestions},
+            )
+
+        running = False
+        for wait_s in (0.25, 0.4, 0.5, 0.5):
+            await asyncio.sleep(wait_s)
+            native_running = await asyncio.to_thread(_is_app_running_native, resolved_app, app_name)
+            if native_running is True:
+                running = True
+                break
+            if native_running is None:
+                chk = await _run_applescript(f'application "{app_name}" is running')
+                if "true" in chk.stdout.lower():
+                    running = True
+                    break
+
+        if not running:
+            # Final fallback check via AppleScript in case bundle name differs from LS process name
+            chk = await _run_applescript(f'application "{app_name}" is running')
+            running = "true" in chk.stdout.lower()
+
+        data_payload = {
+            "app_name": app_name,
+            "running": running,
+            "bundle_id": resolved_app.bundle_id if resolved_app else "",
+            "path": str(resolved_app.path) if resolved_app else "",
+        }
         return ToolResult(
             success=True,
             verified=running,
-            output=f"Opened {app_name}." if running else f"Launched {app_name}.",
-            data={"app_name": app_name, "running": running},
+            output=f"Opened {app_name}." if running else f"Launch requested for {app_name}, but process could not yet be verified as running.",
+            data=data_payload,
         )
 
     if args.action == "switch":
         res = await _run_applescript(f'tell application "{app_name}" to activate')
+        if res.returncode != 0 and resolved_app is not None:
+            res = await _run_exec(["open", str(resolved_app.path)])
         if res.returncode != 0:
             return ToolResult(success=False, verified=False, output=_format_macos_perm_hint(res.stderr), error=res.stderr)
         return ToolResult(success=True, output=f"Switched to {app_name}.", data={"app_name": app_name})
@@ -176,46 +627,196 @@ async def _handle_open_item(args: OpenItemArgs, ctx: ToolContext) -> ToolResult:
     return ToolResult(success=True, output=f"Opened {resolved}.", data={"path": str(resolved)})
 
 
+def _get_display_brightness() -> Optional[int]:
+    """Read main display brightness (0-100) using macOS DisplayServices/CoreDisplay."""
+    if platform.system() != "Darwin":
+        return None
+    try:
+        import ctypes
+        import Quartz
+
+        did = Quartz.CGMainDisplayID()
+        try:
+            ds = ctypes.CDLL("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices")
+            ds.DisplayServicesGetBrightness.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_float)]
+            ds.DisplayServicesGetBrightness.restype = ctypes.c_int32
+            val = ctypes.c_float()
+            if ds.DisplayServicesGetBrightness(did, ctypes.byref(val)) == 0:
+                return max(0, min(100, int(round(float(val.value) * 100.0))))
+        except Exception:
+            pass
+
+        cd = ctypes.CDLL("/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay")
+        cd.CoreDisplay_Display_GetUserBrightness.argtypes = [ctypes.c_uint32]
+        cd.CoreDisplay_Display_GetUserBrightness.restype = ctypes.c_double
+        val_d = float(cd.CoreDisplay_Display_GetUserBrightness(did))
+        return max(0, min(100, int(round(val_d * 100.0))))
+    except Exception:
+        return None
+
+
+def _set_display_brightness(percent: int) -> Optional[int]:
+    """Set main display brightness (0-100) and return verified level, or None if unavailable."""
+    if platform.system() != "Darwin":
+        return None
+    clamped = max(0, min(100, int(percent)))
+    target_f = clamped / 100.0
+    try:
+        import ctypes
+        import Quartz
+
+        did = Quartz.CGMainDisplayID()
+        try:
+            ds = ctypes.CDLL("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices")
+            ds.DisplayServicesSetBrightness.argtypes = [ctypes.c_uint32, ctypes.c_float]
+            ds.DisplayServicesSetBrightness.restype = ctypes.c_int32
+            if ds.DisplayServicesSetBrightness(did, ctypes.c_float(target_f)) == 0:
+                readback = _get_display_brightness()
+                return readback if readback is not None else clamped
+        except Exception:
+            pass
+
+        cd = ctypes.CDLL("/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay")
+        cd.CoreDisplay_Display_SetUserBrightness.argtypes = [ctypes.c_uint32, ctypes.c_double]
+        cd.CoreDisplay_Display_SetUserBrightness.restype = ctypes.c_int32
+        cd.CoreDisplay_Display_SetUserBrightness(did, ctypes.c_double(target_f))
+        readback = _get_display_brightness()
+        return readback if readback is not None else clamped
+    except Exception:
+        return None
+
+
+async def _get_volume_state() -> Tuple[Optional[int], bool, Optional[str]]:
+    res = await _run_applescript('output volume of (get volume settings) & "," & output muted of (get volume settings)')
+    if res.returncode != 0:
+        return None, False, res.stderr.strip() or "Failed to read volume."
+    parts = res.stdout.strip().split(",")
+    try:
+        vol = int(parts[0].strip())
+    except (ValueError, IndexError):
+        vol = None
+    muted = len(parts) > 1 and parts[1].strip().lower() == "true"
+    return vol, muted, None
+
+
 async def _handle_audio_display(args: SystemAudioDisplayArgs, ctx: ToolContext) -> ToolResult:
     if args.action == "get_volume":
-        res = await _run_applescript("output volume of (get volume settings) & \",\" & output muted of (get volume settings)")
-        if res.returncode != 0:
-            return ToolResult(success=False, verified=False, output=res.stderr.strip(), error=res.stderr)
-        parts = res.stdout.strip().split(",")
-        vol = parts[0].strip() if parts else "unknown"
-        muted = parts[1].strip() if len(parts) > 1 else "false"
+        vol, muted, err = await _get_volume_state()
+        if err is not None:
+            return ToolResult(success=False, verified=False, output=err, error=err)
         return ToolResult(
             success=True,
+            verified=True,
             output=f"System volume is {vol}% (muted: {muted}).",
-            data={"volume": vol, "muted": muted == "true"},
+            data={"volume": vol, "muted": muted},
         )
 
-    if args.action == "set_volume":
-        if args.level is None:
-            return ToolResult(success=False, verified=False, output="Volume level (0-100) is required.")
-        res = await _run_applescript(f"set volume output volume {args.level}")
+    if args.action in ("set_volume", "volume_up", "volume_down"):
+        if args.action == "set_volume":
+            if args.level is None:
+                return ToolResult(success=False, verified=False, output="Volume level (0-100) is required.")
+            target = max(0, min(100, int(args.level)))
+        else:
+            cur_vol, _, err = await _get_volume_state()
+            if err is not None or cur_vol is None:
+                return ToolResult(success=False, verified=False, output=err or "Could not read current volume.", error=err)
+            step = args.level if args.level is not None else 15
+            delta = step if args.action == "volume_up" else -step
+            target = max(0, min(100, cur_vol + delta))
+
+        script = (
+            f"set volume output volume {target} without output muted"
+            if target > 0
+            else "set volume output volume 0"
+        )
+        res = await _run_applescript(script)
         if res.returncode != 0:
             return ToolResult(success=False, verified=False, output=res.stderr.strip(), error=res.stderr)
-        return ToolResult(success=True, output=f"System volume set to {args.level}%.", data={"volume": args.level})
+        actual_vol, muted, _ = await _get_volume_state()
+        final_vol = actual_vol if actual_vol is not None else target
+        return ToolResult(
+            success=True,
+            verified=(actual_vol is not None),
+            output=f"System volume set to {final_vol}%.",
+            data={"volume": final_vol, "muted": muted},
+        )
 
     if args.action == "mute":
         res = await _run_applescript("set volume with output muted")
         if res.returncode != 0:
             return ToolResult(success=False, verified=False, output=res.stderr.strip(), error=res.stderr)
-        return ToolResult(success=True, output="System audio muted.")
+        vol, muted, _ = await _get_volume_state()
+        return ToolResult(
+            success=True,
+            verified=bool(muted),
+            output="System audio muted.",
+            data={"volume": vol, "muted": muted},
+        )
 
     if args.action == "unmute":
         res = await _run_applescript("set volume without output muted")
         if res.returncode != 0:
             return ToolResult(success=False, verified=False, output=res.stderr.strip(), error=res.stderr)
-        return ToolResult(success=True, output="System audio unmuted.")
+        vol, muted, _ = await _get_volume_state()
+        return ToolResult(
+            success=True,
+            verified=(not muted),
+            output="System audio unmuted.",
+            data={"volume": vol, "muted": muted},
+        )
+
+    if args.action == "get_brightness":
+        cur = await asyncio.to_thread(_get_display_brightness)
+        if cur is None:
+            return ToolResult(
+                success=False,
+                verified=False,
+                output="Unable to read display brightness on this display.",
+                error="Brightness read unsupported",
+            )
+        return ToolResult(
+            success=True,
+            verified=True,
+            output=f"Display brightness is {cur}%.",
+            data={"brightness": cur},
+        )
+
+    if args.action == "set_brightness":
+        if args.level is None:
+            return ToolResult(success=False, verified=False, output="Brightness level (0-100) is required.")
+        applied = await asyncio.to_thread(_set_display_brightness, args.level)
+        if applied is None:
+            return ToolResult(
+                success=False,
+                verified=False,
+                output="Unable to set display brightness on this display (no supported DisplayServices hardware handle).",
+                error="DisplayServices unavailable",
+            )
+        return ToolResult(
+            success=True,
+            verified=True,
+            output=f"Display brightness set to {applied}%.",
+            data={"brightness": applied},
+        )
 
     if args.action in ("brightness_up", "brightness_down"):
+        cur = await asyncio.to_thread(_get_display_brightness)
+        if cur is not None:
+            step = args.level if args.level is not None else 15
+            target = max(0, min(100, cur + (step if args.action == "brightness_up" else -step)))
+            applied = await asyncio.to_thread(_set_display_brightness, target)
+            if applied is not None:
+                return ToolResult(
+                    success=True,
+                    verified=True,
+                    output=f"Display brightness set to {applied}%.",
+                    data={"brightness": applied},
+                )
         keycode = 144 if args.action == "brightness_up" else 145
         res = await _run_applescript(f'tell application "System Events" to key code {keycode}')
         if res.returncode != 0:
             return ToolResult(success=False, verified=False, output=_format_macos_perm_hint(res.stderr), error=res.stderr)
-        return ToolResult(success=True, output=f"Adjusted display brightness ({args.action}).")
+        return ToolResult(success=True, verified=True, output=f"Adjusted display brightness ({args.action}).")
 
     return ToolResult(success=False, verified=False, output="Unsupported audio/display action.")
 
@@ -551,12 +1152,247 @@ async def _handle_screenshot(args: ScreenshotArgs, ctx: ToolContext) -> ToolResu
     )
 
 
+def _run_bluetooth_subprocess(op: Literal["get", "on", "off"]) -> Tuple[Optional[bool], Optional[str]]:
+    """Run IOBluetooth controller calls in an isolated child process so macOS TCC can never abort the server."""
+    if platform.system() != "Darwin":
+        return None, "Unsupported OS"
+
+    code = (
+        "import ctypes, sys, time\n"
+        "iob = ctypes.CDLL('/System/Library/Frameworks/IOBluetooth.framework/IOBluetooth')\n"
+        "iob.IOBluetoothPreferenceGetControllerPowerState.restype = ctypes.c_int\n"
+        "iob.IOBluetoothPreferenceSetControllerPowerState.argtypes = [ctypes.c_int]\n"
+        "iob.IOBluetoothPreferenceSetControllerPowerState.restype = ctypes.c_void_p\n"
+        "op = sys.argv[1]\n"
+        "if op in ('on', 'off'):\n"
+        "    iob.IOBluetoothPreferenceSetControllerPowerState(1 if op == 'on' else 0)\n"
+        "    time.sleep(0.55)\n"
+        "print(int(iob.IOBluetoothPreferenceGetControllerPowerState()))\n"
+    )
+    try:
+        res = subprocess.run(
+            [sys.executable, "-c", code, op],
+            capture_output=True,
+            text=True,
+            timeout=6.0,
+            check=False,
+        )
+        if res.returncode == 0:
+            out = res.stdout.strip().splitlines()[-1].strip() if res.stdout.strip() else ""
+            if out in ("0", "1"):
+                return (out == "1"), None
+        if res.returncode < 0:
+            return (
+                None,
+                "macOS Privacy/TCC blocked Bluetooth access (Grant Bluetooth permission in System Settings > Privacy & Security > Bluetooth).",
+            )
+        return None, (res.stderr.strip() or f"Bluetooth helper exited with code {res.returncode}")
+    except Exception as exc:
+        return None, str(exc)
+
+
+def _get_bluetooth_power_native() -> Optional[bool]:
+    state, _ = _run_bluetooth_subprocess("get")
+    if state is not None:
+        return state
+    if platform.system() == "Darwin":
+        try:
+            sp = subprocess.run(
+                ["system_profiler", "SPBluetoothDataType"],
+                capture_output=True,
+                text=True,
+                timeout=4.0,
+                check=False,
+            )
+            for line in sp.stdout.splitlines():
+                stripped = line.strip().lower()
+                if stripped.startswith("state:"):
+                    return "on" in stripped
+        except Exception:
+            pass
+    return None
+
+
+def _set_bluetooth_power_native(turn_on: bool) -> Optional[bool]:
+    state, _ = _run_bluetooth_subprocess("on" if turn_on else "off")
+    return state
+
+
+def _find_wifi_device() -> Optional[str]:
+    if platform.system() != "Darwin":
+        return None
+    res = subprocess.run(["networksetup", "-listallhardwareports"], capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        return None
+    lines = res.stdout.splitlines()
+    for idx, line in enumerate(lines):
+        if "Wi-Fi" in line or "AirPort" in line:
+            for nxt in lines[idx : idx + 4]:
+                if nxt.strip().startswith("Device:"):
+                    return nxt.split(":", 1)[1].strip()
+    return None
+
+
+def _get_wifi_power(dev: str) -> Optional[bool]:
+    res = subprocess.run(["networksetup", "-getairportpower", dev], capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        return None
+    low = res.stdout.lower()
+    if ": on" in low:
+        return True
+    if ": off" in low:
+        return False
+    return None
+
+
+def _get_airdrop_mode() -> Optional[str]:
+    if platform.system() != "Darwin":
+        return None
+    res = subprocess.run(
+        ["defaults", "read", "com.apple.sharingd", "DiscoverableMode"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return "Off"
+    val = res.stdout.strip()
+    return val or "Off"
+
+
+async def _handle_system_connectivity(args: SystemConnectivityArgs, ctx: ToolContext) -> ToolResult:
+    if platform.system() != "Darwin":
+        return ToolResult(
+            success=False,
+            verified=False,
+            output="System connectivity controls currently require macOS.",
+            error="Unsupported OS",
+        )
+
+    if args.feature == "bluetooth":
+        if args.action == "status":
+            state = await asyncio.to_thread(_get_bluetooth_power_native)
+            if state is None:
+                return ToolResult(success=False, verified=False, output="Unable to query Bluetooth status.", error="IOBluetooth error")
+            label = "on" if state else "off"
+            return ToolResult(success=True, verified=True, output=f"Bluetooth is {label}.", data={"bluetooth": state})
+        if args.action not in ("on", "off"):
+            return ToolResult(success=False, verified=False, output="Bluetooth action must be 'on', 'off', or 'status'.")
+        want_on = args.action == "on"
+        actual = await asyncio.to_thread(_set_bluetooth_power_native, want_on)
+        if actual is None and shutil.which("blueutil"):
+            await _run_exec(["blueutil", "--power", "1" if want_on else "0"])
+            await asyncio.sleep(0.4)
+            actual = await asyncio.to_thread(_get_bluetooth_power_native)
+        if actual is None:
+            return ToolResult(success=False, verified=False, output="Unable to change Bluetooth power state on this Mac.", error="BT control unavailable")
+        label = "on" if actual else "off"
+        return ToolResult(
+            success=(actual == want_on),
+            verified=(actual == want_on),
+            output=f"Bluetooth turned {label}." if actual == want_on else f"Bluetooth remained {label}.",
+            data={"bluetooth": actual},
+        )
+
+    if args.feature == "wifi":
+        dev = await asyncio.to_thread(_find_wifi_device)
+        if not dev:
+            return ToolResult(success=False, verified=False, output="No Wi-Fi hardware interface found.", error="Missing Wi-Fi device")
+        if args.action == "status":
+            state = await asyncio.to_thread(_get_wifi_power, dev)
+            if state is None:
+                return ToolResult(success=False, verified=False, output="Unable to read Wi-Fi power status.", error="Wi-Fi query failed")
+            label = "on" if state else "off"
+            return ToolResult(success=True, verified=True, output=f"Wi-Fi is {label} ({dev}).", data={"wifi": state, "device": dev})
+        if args.action not in ("on", "off"):
+            return ToolResult(success=False, verified=False, output="Wi-Fi action must be 'on', 'off', or 'status'.")
+        want_on = args.action == "on"
+        res = await _run_exec(["networksetup", "-setairportpower", dev, "on" if want_on else "off"])
+        if res.returncode != 0:
+            return ToolResult(success=False, verified=False, output=f"Could not change Wi-Fi: {res.stderr.strip()}", error=res.stderr)
+        await asyncio.sleep(0.5)
+        actual = await asyncio.to_thread(_get_wifi_power, dev)
+        label = "on" if actual else "off"
+        ok = actual == want_on if actual is not None else True
+        return ToolResult(
+            success=ok,
+            verified=(actual == want_on),
+            output=f"Wi-Fi turned {'on' if want_on else 'off'} ({dev}).",
+            data={"wifi": actual, "device": dev},
+        )
+
+    if args.feature == "airdrop":
+        if args.action == "status":
+            mode = await asyncio.to_thread(_get_airdrop_mode)
+            return ToolResult(success=True, verified=True, output=f"AirDrop is set to {mode}.", data={"airdrop": mode})
+        target_mode = {
+            "on": "Everyone",
+            "everyone": "Everyone",
+            "contacts_only": "Contacts Only",
+            "off": "Off",
+        }.get(args.action)
+        if not target_mode:
+            return ToolResult(success=False, verified=False, output="Unsupported AirDrop mode.")
+
+        # AirDrop requires both Wi-Fi and Bluetooth when enabled
+        if target_mode != "Off":
+            bt_state = await asyncio.to_thread(_get_bluetooth_power_native)
+            if bt_state is False:
+                await asyncio.to_thread(_set_bluetooth_power_native, True)
+            dev = await asyncio.to_thread(_find_wifi_device)
+            if dev and (await asyncio.to_thread(_get_wifi_power, dev)) is False:
+                await _run_exec(["networksetup", "-setairportpower", dev, "on"])
+
+        w_res = await _run_exec(["defaults", "write", "com.apple.sharingd", "DiscoverableMode", "-string", target_mode])
+        if w_res.returncode != 0:
+            return ToolResult(success=False, verified=False, output=f"Failed to set AirDrop: {w_res.stderr.strip()}", error=w_res.stderr)
+        await _run_exec(["killall", "sharingd"])
+        await asyncio.sleep(0.35)
+        actual_mode = await asyncio.to_thread(_get_airdrop_mode)
+        matched = (actual_mode or "").lower() == target_mode.lower()
+        return ToolResult(
+            success=matched,
+            verified=matched,
+            output=f"AirDrop set to {actual_mode or target_mode}." + (" (Wi-Fi & Bluetooth enabled.)" if target_mode != "Off" else ""),
+            data={"airdrop": actual_mode or target_mode},
+        )
+
+    if args.feature == "dark_mode":
+        if args.action == "status":
+            res = await _run_applescript('tell application "System Events" to tell appearance preferences to get dark mode')
+            if res.returncode != 0:
+                return ToolResult(success=False, verified=False, output=_format_macos_perm_hint(res.stderr), error=res.stderr)
+            is_dark = "true" in res.stdout.lower()
+            return ToolResult(success=True, verified=True, output=f"Dark Mode is {'on' if is_dark else 'off'}.", data={"dark_mode": is_dark})
+        if args.action not in ("on", "off"):
+            return ToolResult(success=False, verified=False, output="Dark Mode action must be 'on', 'off', or 'status'.")
+        want_dark = args.action == "on"
+        res = await _run_applescript(
+            f'tell application "System Events" to tell appearance preferences to set dark mode to {"true" if want_dark else "false"}'
+        )
+        if res.returncode != 0:
+            return ToolResult(success=False, verified=False, output=_format_macos_perm_hint(res.stderr), error=res.stderr)
+        chk = await _run_applescript('tell application "System Events" to tell appearance preferences to get dark mode')
+        actual_dark = "true" in chk.stdout.lower() if chk.returncode == 0 else want_dark
+        return ToolResult(
+            success=True,
+            verified=(chk.returncode == 0 and actual_dark == want_dark),
+            output=f"Dark Mode turned {'on' if actual_dark else 'off'}.",
+            data={"dark_mode": actual_dark},
+        )
+
+    return ToolResult(success=False, verified=False, output="Unsupported connectivity feature.")
+
+
 def register_macos_tools(registry) -> None:
     """Register all native macOS automation tools."""
     registry.register(
         ToolDefinition(
             name="manage_application",
-            description="Open, switch to, minimize, close, or list running macOS applications.",
+            description=(
+                "Open, switch to, minimize, close running macOS applications, or list running/installed apps "
+                "(supports all apps in /Applications, /System/Applications such as Notes, App Store, System Settings, Utilities, and aliases like VS Code or Chrome)."
+            ),
             parameters_model=ManageAppArgs,
             handler=_handle_manage_app,
             risk_evaluator=lambda a: RiskLevel.CONFIRMATION_REQUIRED if a.action == "close" else RiskLevel.SAFE,
@@ -577,7 +1413,10 @@ def register_macos_tools(registry) -> None:
     registry.register(
         ToolDefinition(
             name="system_audio_display",
-            description="Get or set macOS system volume, mute/unmute audio, or adjust display brightness.",
+            description=(
+                "Get or set macOS system volume (0-100%, volume_up, volume_down, mute, unmute) "
+                "and display brightness (get_brightness, set_brightness 0-100%, brightness_up, brightness_down)."
+            ),
             parameters_model=SystemAudioDisplayArgs,
             handler=_handle_audio_display,
             risk_level=RiskLevel.SAFE,
@@ -631,6 +1470,19 @@ def register_macos_tools(registry) -> None:
             description="Capture a macOS screenshot and save it to an authorized folder (Desktop by default).",
             parameters_model=ScreenshotArgs,
             handler=_handle_screenshot,
+            risk_level=RiskLevel.SAFE,
+            category="macos",
+        )
+    )
+    registry.register(
+        ToolDefinition(
+            name="system_connectivity",
+            description=(
+                "Control or check macOS Wi-Fi, Bluetooth, AirDrop (everyone, contacts_only, off), and Dark Mode "
+                "(turn on/off/status cleanly with live verification)."
+            ),
+            parameters_model=SystemConnectivityArgs,
+            handler=_handle_system_connectivity,
             risk_level=RiskLevel.SAFE,
             category="macos",
         )

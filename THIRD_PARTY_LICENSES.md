@@ -22,7 +22,18 @@ This document tracks the open-source models and Python libraries used by J.A.R.V
 - `playwright` (Chromium browser automation): Apache-2.0
 - `pyobjc-framework-Quartz`, `pyobjc-framework-Vision`, `pyobjc-framework-AVFoundation`, `pyobjc-framework-ScreenCaptureKit` (macOS-only adapters): MIT
 - `pillow` (HPND), `opencv-python-headless` (Apache-2.0)
+- `pypdf` (BSD-3-Clause), `python-docx` (MIT)
+
+## Desktop UI & Markdown Rendering (Phase 9.6)
+
+- `react-markdown`, `remark-gfm`, `remark-math`, `rehype-katex`, `katex`, `rehype-highlight`, `highlight.js`: MIT / BSD-3-Clause
+
+## Desktop Graphics & 3D Assets (Phase 9.15)
+
+- `three` (`0.187.0`), `@react-three/fiber` (`9.8.2`), `@react-three/drei` (`10.7.9`), `@react-three/postprocessing` (`3.2.2`), `postprocessing` (`6.39.6`), `simplex-noise` (`4.0.3`): MIT
+- `desktop/public/hdri/studio_dark.hdr`: Original procedural studio softbox HDRI baked via Blender 5.3.1 (CC0 / Project-authored, 100% offline local asset)
+- `desktop/public/models/JarvisCore_{high,medium,low}.glb`: Original 3D geometry generated with Blender 5.3.1 (`tools/blender/`)
 
 ## Distribution Privacy Guarantee
 
-Private user data (`data/memory.db`, `data/speaker_profile.json`, `data/browser_profile/`, `logs/audit.jsonl`, `.env`, `config/music_library.json`) is excluded from version control and must never be bundled into distributable installers. Every installation initializes an independent user data directory.
+Private user data (`data/memory.db`, `data/conversations.db`, `data/attachments/`, `data/speaker_profile.json`, `data/browser_profile/`, `logs/audit.jsonl`, `.env`, `config/music_library.json`) is excluded from version control and must never be bundled into distributable installers. Every installation initializes an independent user data directory.

@@ -22,6 +22,8 @@ _EMOJI_SYMBOL_RE = re.compile(
     "]+",
     flags=re.UNICODE,
 )
+_LATEX_BLOCK_RE = re.compile(r"\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]")
+_LATEX_INLINE_RE = re.compile(r"\$([^$\n]+)\$|\\\(([^)]+)\\\)")
 _STRAY_SYMBOLS_RE = re.compile(r"[#*~`|]+")
 _WHITESPACE_RE = re.compile(r"\s+")
 
@@ -29,9 +31,11 @@ _SENTENCE_BOUNDARY_RE = re.compile(r"(?<=[.!?])\s+|\n+")
 
 
 def clean_for_speech(text: str) -> str:
-    """Normalize markdown, emojis, and formatting artifacts so TTS reads natural prose."""
+    """Normalize markdown, emojis, LaTeX, and formatting artifacts so TTS reads natural prose."""
     cleaned = text
-    cleaned = _FENCED_CODE_RE.sub(" ", cleaned)
+    cleaned = _FENCED_CODE_RE.sub(" (code block omitted) ", cleaned) if "```" in cleaned and len(cleaned) > 160 else _FENCED_CODE_RE.sub(" ", cleaned)
+    cleaned = _LATEX_BLOCK_RE.sub(" ", cleaned)
+    cleaned = _LATEX_INLINE_RE.sub(lambda m: m.group(1) or m.group(2) or "", cleaned)
     cleaned = _MARKDOWN_LINK_RE.sub(r"\1", cleaned)
     cleaned = _HORIZONTAL_RULE_RE.sub(" ", cleaned)
     cleaned = _MARKDOWN_HEADER_RE.sub(" ", cleaned)
@@ -46,6 +50,28 @@ def clean_for_speech(text: str) -> str:
     if not any(ch.isalnum() for ch in cleaned):
         return ""
     return cleaned
+
+
+def strip_markdown_for_tts(text: str) -> str:
+    """Convert full markdown assistant response into clean speakable prose without raw syntax."""
+    lines = []
+    in_fence = False
+    added_code_note = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            if in_fence and not added_code_note:
+                lines.append("Code snippet included.")
+                added_code_note = True
+            continue
+        if in_fence:
+            continue
+        # Skip raw markdown table divider lines
+        if stripped and all(ch in "|-: " for ch in stripped):
+            continue
+        lines.append(line)
+    return clean_for_speech(" ".join(lines))
 
 
 class ReasoningFilter:

@@ -154,6 +154,12 @@ class Settings(BaseSettings):
         ]
     )
 
+    # Phase 9.6: Desktop Multi-Conversation Storage & Attachments
+    conversations_db_path: str = "data/conversations.db"
+    attachments_dir: str = "data/attachments"
+    max_attachment_size_mb: int = Field(default=15, ge=1, le=100)
+    max_attachment_text_chars: int = Field(default=14000, ge=1000, le=60000)
+
     @field_validator("ollama_base_url")
     @classmethod
     def _validate_local_ollama_url(cls, value: str) -> str:

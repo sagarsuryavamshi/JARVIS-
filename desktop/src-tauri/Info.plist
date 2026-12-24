@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSCameraUsageDescription</key>
+	<string>J.A.R.V.I.S. needs camera access only when you explicitly request a camera capture or visual analysis.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>J.A.R.V.I.S. uses local microphone audio for wake-word detection, voice commands, and speaker verification.</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>J.A.R.V.I.S. captures your screen locally only when you click screen capture or ask it to inspect a window.</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>J.A.R.V.I.S. uses macOS automation only for user-authorized application and media control.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>J.A.R.V.I.S. uses Bluetooth access only to check or toggle Bluetooth power and AirDrop when you request it.</string>
+	<key>NSBluetoothPeripheralUsageDescription</key>
+	<string>J.A.R.V.I.S. uses Bluetooth access only to check or toggle Bluetooth power and AirDrop when you request it.</string>
+</dict>
+</plist>

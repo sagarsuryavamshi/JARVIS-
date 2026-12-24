@@ -67,8 +67,19 @@ class IdentityManager:
         self._last_mtime: Optional[float] = None
         self._identity: AssistantIdentity = self._load_or_initialize_sync()
 
+    @property
+    def override_path(self) -> Path:
+        return self.config_path.with_name(f"{self.config_path.stem}.local{self.config_path.suffix}")
+
+    def _effective_path(self) -> Path:
+        ov = self.override_path
+        if ov.exists() and ov.stat().st_size > 0:
+            return ov
+        return self.config_path
+
     def _load_or_initialize_sync(self) -> AssistantIdentity:
-        if not self.config_path.exists() or self.config_path.stat().st_size == 0:
+        target = self._effective_path()
+        if not target.exists() or target.stat().st_size == 0:
             default_identity = AssistantIdentity()
             self._write_atomic_sync(default_identity)
             return default_identity
@@ -76,11 +87,12 @@ class IdentityManager:
         return self._read_and_validate_sync()
 
     def _read_and_validate_sync(self) -> AssistantIdentity:
-        raw_text = self.config_path.read_text(encoding="utf-8")
+        target = self._effective_path()
+        raw_text = target.read_text(encoding="utf-8")
         data = json.loads(raw_text)
         if not isinstance(data, dict):
             raise ValueError(
-                f"Identity configuration at {self.config_path} must be a JSON object."
+                f"Identity configuration at {target} must be a JSON object."
             )
         # Auto-derive wake_word from assistant_name if omitted in external JSON
         if "wake_word" not in data and "assistant_name" in data:
@@ -88,22 +100,23 @@ class IdentityManager:
             if name:
                 data["wake_word"] = f"Hey {name}"
         identity = AssistantIdentity.model_validate(data)
-        self._last_mtime = self.config_path.stat().st_mtime
+        self._last_mtime = target.stat().st_mtime
         return identity
 
     def _write_atomic_sync(self, identity: AssistantIdentity) -> None:
-        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        target = self._effective_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(identity.model_dump(), indent=2, ensure_ascii=False) + "\n"
         fd, tmp_path = tempfile.mkstemp(
-            dir=str(self.config_path.parent),
+            dir=str(target.parent),
             prefix=".identity_",
             suffix=".tmp",
         )
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(payload)
-            os.replace(tmp_path, self.config_path)
-            self._last_mtime = self.config_path.stat().st_mtime
+            os.replace(tmp_path, target)
+            self._last_mtime = target.stat().st_mtime
         except Exception:
             if os.path.exists(tmp_path):
                 os.unlink(tmp_path)
@@ -123,23 +136,24 @@ class IdentityManager:
 
     def get_identity(self, auto_reload: bool = True) -> AssistantIdentity:
         """Return the current identity, reloading automatically if the JSON file changed on disk."""
-        if auto_reload and self.config_path.exists():
+        target = self._effective_path()
+        if auto_reload and target.exists():
             try:
-                mtime = self.config_path.stat().st_mtime
+                mtime = target.stat().st_mtime
                 if self._last_mtime is None or mtime > self._last_mtime:
                     updated = self._read_and_validate_sync()
                     if updated != self._identity:
                         self._identity = updated
                         logger.info(
                             "Reloaded assistant identity from %s: %s",
-                            self.config_path,
+                            target,
                             updated.assistant_name,
                         )
                         self._notify_listeners(updated)
             except Exception as exc:
                 logger.warning(
                     "Failed to auto-reload %s (%s); keeping previous valid identity.",
-                    self.config_path,
+                    target,
                     exc,
                 )
         return self._identity
