@@ -138,12 +138,15 @@ class ScreenObserver:
         """Capture screen, active/selected window, or region locally on macOS."""
         adapter = get_platform_adapter()
         perms = adapter.check_vision_permissions()
-        if adapter.supports_native_automation() and not perms.get("screen_recording", True):
-            return ScreenCaptureResult(
-                success=False,
-                mode=mode,
-                error="Screen Recording permission is not granted in macOS System Settings > Privacy & Security.",
-            )
+        had_preflight = bool(perms.get("screen_recording", True))
+        if adapter.supports_native_automation() and not had_preflight:
+            try:
+                import Quartz
+
+                if hasattr(Quartz, "CGRequestScreenCaptureAccess"):
+                    Quartz.CGRequestScreenCaptureAccess()
+            except Exception:
+                pass
 
         fg = adapter.get_foreground_window()
         app_name = str((fg or {}).get("app_name", ""))
@@ -177,11 +180,21 @@ class ScreenObserver:
         used_win_id: Optional[int] = None
         used_disp_id: Optional[int] = None
 
+        is_self_window = app_name.strip().lower() in (
+            "j.a.r.v.i.s.",
+            "jarvis",
+            "jarvis-desktop",
+        )
         if mode == CaptureMode.REGION and region is not None:
             rx, ry, rw, rh = region
             cmd.extend(["-R", f"{rx},{ry},{rw},{rh}"])
             bounds = (float(rx), float(ry), float(rw), float(rh))
-        elif mode in (CaptureMode.ACTIVE_WINDOW, CaptureMode.SELECTED_WINDOW) and target_win and int(target_win.get("window_id", 0)) > 0:
+        elif (
+            mode in (CaptureMode.ACTIVE_WINDOW, CaptureMode.SELECTED_WINDOW)
+            and target_win
+            and int(target_win.get("window_id", 0)) > 0
+            and not (mode == CaptureMode.ACTIVE_WINDOW and is_self_window)
+        ):
             used_win_id = int(target_win["window_id"])
             cmd.extend(["-l", str(used_win_id)])
             bounds = (
@@ -216,7 +229,15 @@ class ScreenObserver:
                 timeout=20,
             )
         if proc.returncode != 0 or not out_path.is_file():
-            err_msg = (proc.stderr or proc.stdout or "Screen capture failed or permission denied.").strip()
+            raw_err = (proc.stderr or proc.stdout or "").strip()
+            if not had_preflight:
+                err_msg = (
+                    "Screen Recording permission is not active for this J.A.R.V.I.S. build. "
+                    "In macOS System Settings > Privacy & Security > Screen & System Audio Recording, "
+                    "toggle J.A.R.V.I.S. OFF and back ON (or re-add it), then retry."
+                )
+            else:
+                err_msg = raw_err or "Screen capture failed or permission denied."
             return ScreenCaptureResult(
                 success=False,
                 mode=mode,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,12 +22,14 @@ from jarvis.config import Settings
 from jarvis.core.attachments import AttachmentManager
 from jarvis.core.conversations import ConversationStore
 from jarvis.core.identity import AssistantIdentity, IdentityManager
+from jarvis.core.preferences import AppSettings, DesktopSettingsStore, sync_launch_at_login
 from jarvis.core.ollama_client import (
     OllamaChatResult,
     OllamaClient,
     OllamaStatus,
     OllamaToolCall,
 )
+from jarvis.core.response_policy import LOCAL_GREETING, choose_response
 from jarvis.core.session import Session, SessionManager
 from jarvis.interfaces.registry import CapabilityRegistry
 from jarvis.memory import (
@@ -364,6 +367,60 @@ def extract_timer_alarm_request(text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def extract_camera_vision_request(text: str) -> Optional[Dict[str, Any]]:
+    """Parse natural-language camera enable/disable and visual observation prompts."""
+    cleaned = " ".join(text.strip().split())
+    if not cleaned or len(cleaned) > 220:
+        return None
+    low = cleaned.lower().rstrip(".!?")
+
+    if any(w in low for w in ("how do ", "how to ", "explain ", "what is a camera", "what is camera")):
+        return None
+
+    # Turn off / stop camera
+    if re.search(
+        r"\b(?:turn\s+off|disable|stop|close|shut\s+off|off)\s+(?:the\s+|my\s+)?(?:camera|webcam)(?:\s+mode)?\b",
+        low,
+    ):
+        return {"action": "stop"}
+
+    has_camera_word = bool(re.search(r"\b(?:camera|webcam)\b", low))
+    wants_enable = bool(
+        re.search(
+            r"\b(?:turn\s+on|enable|open|start|activate)\s+(?:the\s+|my\s+)?(?:camera|webcam)\b",
+            low,
+        )
+    )
+    wants_visual_query = bool(
+        re.search(
+            r"\b(?:see|look|view|watch|check|describe|tell|read|analyze|observe|wearing|holding|what\s+can\s+you|what\s+do\s+you|who\s+is|show\s+me|snap|take\s+a?\s*photo|capture)\b",
+            low,
+        )
+    )
+
+    if wants_enable:
+        if wants_visual_query and not re.fullmatch(
+            r"(?:please\s+|can you\s+|could you\s+)?(?:turn\s+on|enable|open|start|activate)\s+(?:the\s+|my\s+)?(?:camera|webcam)(?:\s+(?:please|now|for me))?",
+            low,
+        ):
+            return {"action": "start_and_observe", "prompt": cleaned, "keep_open": True}
+        return {"action": "start"}
+
+    if has_camera_word and wants_visual_query:
+        return {"action": "start_and_observe", "prompt": cleaned, "keep_open": False}
+
+    if (
+        not any(w in low for w in ("screen", "screenshot", "image", "picture", "file", "pdf", "attachment"))
+        and re.search(
+            r"\b(?:what\s+am\s+i\s+(?:wearing|holding)|what\s+can\s+you\s+see|what\s+do\s+you\s+see|describe\s+what\s+you\s+see|read\s+this\s+document)\b",
+            low,
+        )
+    ):
+        return {"action": "observe_auto", "prompt": cleaned, "keep_open": False}
+
+    return None
+
+
 class JarvisEngine:
     """Coordinates dynamic identity, conversation context, local LLM inference, and future capabilities."""
 
@@ -394,6 +451,7 @@ class JarvisEngine:
             timeout_seconds=settings.ollama_timeout_seconds,
             keep_alive=settings.ollama_keep_alive,
             default_think=settings.think,
+            response_timings=settings.response_timings,
         )
         self.sessions = session_manager or SessionManager(
             max_history_tokens=settings.max_history_tokens,
@@ -451,16 +509,17 @@ class JarvisEngine:
         )
         self.capabilities.task_executor = self.agent
         self.conversations = conversation_store or ConversationStore(db_path=settings.conversations_db_path)
+        self.desktop_settings = DesktopSettingsStore(path=settings.desktop_settings_path)
         self.attachments = attachment_manager or AttachmentManager(
             base_dir=settings.attachments_dir,
             max_size_mb=settings.max_attachment_size_mb,
             max_prompt_chars=settings.max_attachment_text_chars,
             vision=self.vision,
         )
-        # Keep default runtime config/identity.json aligned with persisted config/personalities.json on startup
+        # Keep runtime identity config aligned with persisted personalities config on startup
         if (
-            self.identity_manager.config_path == Path("config/identity.json")
-            and self.personalities.config_path == Path("config/personalities.json")
+            self.identity_manager.config_path == Path(self.settings.identity_config_path)
+            and self.personalities.config_path == Path(self.settings.personalities_config_path)
         ):
             active = self.personalities.get_active()
             ident = self.identity_manager.get_identity(auto_reload=False)
@@ -486,6 +545,113 @@ class JarvisEngine:
                 self.identity_manager._write_atomic_sync(synced)
         self.identity_manager.subscribe(self._on_identity_changed)
         self.personalities.subscribe(self._on_personality_changed)
+        self._apply_settings_sync(self.desktop_settings.get())
+
+    def _apply_settings_sync(self, cfg: AppSettings) -> None:
+        """Apply persisted AI/vision/privacy/mic settings cleanly onto runtime subsystems."""
+        self.settings.ollama_model = cfg.ai.active_model
+        self.ollama.model = cfg.ai.active_model
+        self.settings.ollama_num_ctx = cfg.ai.num_ctx
+        self.settings.ollama_num_predict = cfg.ai.num_predict
+        self.settings.temperature = cfg.ai.temperature
+        self.settings.top_p = cfg.ai.top_p
+        self.settings.vad_threshold = cfg.mic.vad_threshold
+        self.settings.kws_keywords_threshold = cfg.mic.kws_threshold
+        self.settings.enable_noise_suppression = cfg.mic.noise_suppression
+        self.settings.enable_echo_cancellation = cfg.mic.echo_cancellation
+        self.settings.enable_shift_interrupt = bool(cfg.mic.shift_interrupt_enabled)
+        self.settings.owner_only_mode = cfg.mic.owner_only_mode
+        self.settings.guest_mode = cfg.mic.guest_mode
+        self.settings.camera_device_index = cfg.vision.default_camera
+        self.camera.device_index = cfg.vision.default_camera
+        self.settings.vision_ocr_confidence_threshold = cfg.vision.ocr_threshold
+        self.memory._enabled = bool(cfg.privacy.memory_enabled)
+        self.settings.memory_auto_extract = bool(cfg.privacy.memory_auto_extract)
+        try:
+            self.agent.set_autonomy_mode(AutonomyMode(cfg.privacy.autonomy_mode))
+        except Exception:
+            pass
+        if self.capabilities.voice_input is not None:
+            vp = self.capabilities.voice_input
+            if hasattr(vp, "wake_word_enabled"):
+                vp.wake_word_enabled = bool(cfg.mic.wake_word_enabled)
+            if hasattr(vp, "speaker_verifier") and vp.speaker_verifier is not None:
+                vp.speaker_verifier.owner_only_mode = bool(cfg.mic.owner_only_mode)
+                vp.speaker_verifier.guest_mode = bool(cfg.mic.guest_mode)
+        if self.capabilities.speech_output is not None:
+            tts = self.capabilities.speech_output
+            active_id = self.active_personality.id.lower()
+            vol = cfg.voice.friday_volume if active_id == "friday" else cfg.voice.jarvis_volume
+            if hasattr(tts, "set_output_volume"):
+                tts.set_output_volume(vol)
+            if hasattr(tts, "configure_speech_options"):
+                tts.configure_speech_options(
+                    tts_engine=cfg.voice.tts_engine,
+                    performance_mode=cfg.voice.performance_mode,
+                    expression_intensity=cfg.voice.expression_intensity,
+                    natural_expressions=cfg.voice.natural_expressions,
+                    auto_language_detection=cfg.voice.auto_language_detection,
+                )
+            if self.personalities.config_path == Path(self.settings.personalities_config_path):
+                from jarvis.voice.tts import resolve_kokoro_lang, resolve_macos_fallback_voice
+
+                voice_id = cfg.voice.friday_voice if active_id == "friday" else cfg.voice.jarvis_voice
+                spd = cfg.voice.friday_speed if active_id == "friday" else cfg.voice.jarvis_speed
+                lang = resolve_kokoro_lang("en", voice_id)
+                configure_voice = getattr(tts, "configure_voice", None)
+                if callable(configure_voice):
+                    try:
+                        configure_voice(voice_id, lang, spd, personality_id=active_id)
+                    except TypeError:
+                        configure_voice(voice_id, lang, spd)
+                if hasattr(tts, "macos_fallback_voice"):
+                    tts.macos_fallback_voice = resolve_macos_fallback_voice(
+                        voice_id, self.active_personality.macos_fallback_voice
+                    )
+        if cfg.general.launch_at_login and os.environ.get("JARVIS_APP_BUNDLE_PATH"):
+            sync_launch_at_login(True)
+
+    async def apply_desktop_settings(self, cfg: AppSettings) -> None:
+        """Apply updated desktop settings across engine, personalities, voice, and legacy prefs."""
+        from jarvis.voice.tts import resolve_kokoro_lang, resolve_macos_fallback_voice
+
+        self._apply_settings_sync(cfg)
+        await self.memory.set_enabled(bool(cfg.privacy.memory_enabled))
+        # Sync voice IDs, accents, fallback voices, and speaking speeds onto jarvis & friday personalities
+        for pid, voice_id, spd in (
+            ("jarvis", cfg.voice.jarvis_voice, cfg.voice.jarvis_speed),
+            ("friday", cfg.voice.friday_voice, cfg.voice.friday_speed),
+        ):
+            prof = self.personalities.get(pid)
+            if prof is None:
+                continue
+            target_lang = resolve_kokoro_lang("en", voice_id)
+            target_fb = resolve_macos_fallback_voice(voice_id, prof.macos_fallback_voice)
+            if (
+                prof.voice != voice_id
+                or abs(prof.speaking_speed - spd) > 0.001
+                or prof.language.lower() != target_lang.lower()
+                or prof.macos_fallback_voice != target_fb
+            ):
+                await self.personalities.update_fields(
+                    pid,
+                    {
+                        "voice": voice_id,
+                        "speaking_speed": spd,
+                        "language": target_lang,
+                        "macos_fallback_voice": target_fb,
+                    },
+                )
+        # Keep Phase 9.6 conversation preferences table synchronized
+        await self.conversations.update_preferences(
+            {
+                "restore_last_conversation": cfg.general.restore_last_conversation,
+                "auto_speak_replies": cfg.voice.auto_speak_replies,
+                "show_timestamps": cfg.chat.show_timestamps,
+            }
+        )
+        # Best-effort LaunchAgent registration when toggled
+        sync_launch_at_login(cfg.general.launch_at_login)
 
     def _on_personality_changed(self, profile: PersonalityProfile) -> None:
         """Propagate active personality changes to voice/speech subsystems."""
@@ -637,6 +803,24 @@ class JarvisEngine:
         registered = self.capabilities.describe_active()
         if registered:
             extra_parts.append(f"Active subsystems: {', '.join(registered)}")
+
+        ai_cfg = self.desktop_settings.get().ai
+        style_notes = {
+            "concise": "Response style preference: Be concise, direct, and to the point.",
+            "detailed": "Response style preference: Provide thorough, clear explanations with helpful detail.",
+            "technical": "Response style preference: Prioritize technical precision, architecture details, and exact terminology.",
+        }
+        if ai_cfg.response_style in style_notes:
+            extra_parts.append(style_notes[ai_cfg.response_style])
+        lang_notes = {
+            "en": "Preferred response language: English.",
+            "hi": "Preferred response language: Hindi (Devanagari or natural conversational Hindi as appropriate).",
+            "hinglish": "Preferred response language: Hinglish (natural blend of Hindi and English in Latin script).",
+        }
+        if ai_cfg.response_language in lang_notes:
+            extra_parts.append(lang_notes[ai_cfg.response_language])
+        if ai_cfg.custom_instructions.strip():
+            extra_parts.append(f"User custom instructions: {ai_cfg.custom_instructions.strip()}")
 
         extra_context = "\n".join(extra_parts) if extra_parts else None
         return build_system_prompt(identity=identity, extra_context=extra_context)
@@ -795,9 +979,100 @@ class JarvisEngine:
         temporary: bool = False,
         approval_id: Optional[str] = None,
         on_tool_status: Optional[Callable[[str], None]] = None,
+        has_attachments: bool = False,
     ) -> Optional[Tuple[str, List[str], Optional[str]]]:
-        """Deterministically execute single-intent app, audio/brightness, and timer/alarm actions."""
+        """Deterministically execute single-intent app, audio/brightness, timer/alarm, and camera actions."""
         addr = identity.address_user_as
+
+        # 0. Camera enable / disable / see-through-camera queries
+        if not has_attachments and self.tools.get("camera_observe") is not None and self.tools.get("camera_control") is not None:
+            cam_req = extract_camera_vision_request(cleaned_message)
+            if cam_req is not None:
+                act = cam_req["action"]
+                if act == "stop":
+                    t_res, err_reply, err_approval = await self._run_direct_tool(
+                        tool_name="camera_control",
+                        arguments={"action": "stop"},
+                        session_id=session_id,
+                        identity=identity,
+                        temporary=temporary,
+                        approval_id=approval_id,
+                        on_tool_status=on_tool_status,
+                        status_label="Turning off camera...",
+                    )
+                    if err_reply is not None:
+                        return err_reply, ["camera_control"], err_approval
+                    assert t_res is not None
+                    return f"Camera turned off, {addr}.", ["camera_control"], None
+
+                if act == "start":
+                    t_res, err_reply, err_approval = await self._run_direct_tool(
+                        tool_name="camera_control",
+                        arguments={"action": "start"},
+                        session_id=session_id,
+                        identity=identity,
+                        temporary=temporary,
+                        approval_id=approval_id,
+                        on_tool_status=on_tool_status,
+                        status_label="Starting camera...",
+                    )
+                    if err_reply is not None:
+                        return err_reply, ["camera_control"], err_approval
+                    assert t_res is not None
+                    if not t_res.success:
+                        return f"I couldn't start the camera, {addr}: {t_res.output}", ["camera_control"], None
+                    return f"Camera is enabled, {addr}. Ask me what you'd like to inspect anytime.", ["camera_control"], None
+
+                # start_and_observe / observe_auto
+                was_active = self.camera.is_active
+                used_tools: List[str] = []
+                if not was_active:
+                    if act == "observe_auto" and "wearing" not in cleaned_message.lower() and "holding" not in cleaned_message.lower():
+                        # For generic "what can you see" when camera is off, only auto-open if no screen ambiguity; here open briefly cleanly.
+                        pass
+                    start_res, err_reply, err_approval = await self._run_direct_tool(
+                        tool_name="camera_control",
+                        arguments={"action": "start"},
+                        session_id=session_id,
+                        identity=identity,
+                        temporary=temporary,
+                        approval_id=approval_id,
+                        on_tool_status=on_tool_status,
+                        status_label="Opening camera...",
+                    )
+                    used_tools.append("camera_control")
+                    if err_reply is not None:
+                        return err_reply, used_tools, err_approval
+                    assert start_res is not None
+                    if not start_res.success:
+                        return f"I couldn't open the camera, {addr}: {start_res.output}", used_tools, None
+
+                try:
+                    obs_res, err_reply, err_approval = await self._run_direct_tool(
+                        tool_name="camera_observe",
+                        arguments={"prompt": str(cam_req.get("prompt") or cleaned_message)},
+                        session_id=session_id,
+                        identity=identity,
+                        temporary=temporary,
+                        approval_id=approval_id,
+                        on_tool_status=on_tool_status,
+                        status_label="Analyzing camera view...",
+                    )
+                    used_tools.append("camera_observe")
+                    if err_reply is not None:
+                        return err_reply, used_tools, err_approval
+                    assert obs_res is not None
+                    if not obs_res.success:
+                        return f"I couldn't inspect the camera frame, {addr}: {obs_res.output}", used_tools, None
+                    summary = ""
+                    if isinstance(obs_res.data, dict):
+                        summary = str(obs_res.data.get("summary") or "").strip()
+                    if not summary:
+                        summary = obs_res.output
+                    return summary, used_tools, None
+                finally:
+                    if not was_active and not cam_req.get("keep_open") and self.camera.is_active:
+                        self.camera.stop()
 
         # 1. Volume / Display Brightness
         if self.tools.get("system_audio_display") is not None:
@@ -977,6 +1252,11 @@ class JarvisEngine:
                 )
             cleaned = remainder.strip()
 
+        run_agent = use_tools and (force_agent or should_use_agent(cleaned))
+        plan = choose_response(
+            cleaned, model=self.settings.ollama_model, address=current_identity.address_user_as,
+            enabled=self.settings.adaptive_thinking, override=think, agent=run_agent,
+        )
         if use_tools:
             approval_reply = await self._maybe_handle_pending_approval(cleaned, session.session_id)
             if approval_reply is not None:
@@ -989,11 +1269,12 @@ class JarvisEngine:
                     message_count=session.message_count,
                 )
 
-            if force_agent or should_use_agent(cleaned):
+            if run_agent:
                 task = await self.agent.create_and_run_task(
                     cleaned,
                     session_id=session.session_id,
                     personality_id=self.active_personality.id,
+                    plan_think=bool(plan.think),
                 )
                 reply_text = self._format_agent_reply(task, current_identity.address_user_as)
                 await self.sessions.append_message(session.session_id, "assistant", reply_text)
@@ -1033,6 +1314,14 @@ class JarvisEngine:
                     pending_approval_id=d_approval,
                 )
 
+        if plan.greeting is not None:
+            await self.sessions.append_message(session.session_id, "assistant", plan.greeting)
+            return EngineReply(
+                session_id=session.session_id, content=plan.greeting,
+                assistant_name=current_identity.assistant_name, model=LOCAL_GREETING,
+                message_count=session.message_count,
+            )
+
         retrieved = (
             await self.memory.search(cleaned, limit=self.settings.memory_max_retrieved)
             if self.memory.is_enabled
@@ -1055,7 +1344,7 @@ class JarvisEngine:
             result = await self.ollama.chat(
                 messages=working_messages,
                 options=options,
-                think=think,
+                think=plan.think,
                 tools=ollama_tools,
             )
             last_result = result
@@ -1190,6 +1479,12 @@ class JarvisEngine:
                 return
             cleaned = remainder.strip()
 
+        run_agent = use_tools and (force_agent or should_use_agent(cleaned))
+        plan = choose_response(
+            cleaned, model=self.settings.ollama_model, address=current_identity.address_user_as,
+            enabled=self.settings.adaptive_thinking, override=think, agent=run_agent,
+            has_attachment=bool(attachment_context),
+        )
         if use_tools:
             approval_reply = await self._maybe_handle_pending_approval(cleaned, session.session_id)
             if approval_reply is not None:
@@ -1204,7 +1499,7 @@ class JarvisEngine:
                 )
                 return
 
-            if force_agent or should_use_agent(cleaned):
+            if run_agent:
                 def _on_agent_ev(ev) -> None:
                     if on_tool_status is not None:
                         on_tool_status(ev.message)
@@ -1215,6 +1510,7 @@ class JarvisEngine:
                         cleaned,
                         session_id=session.session_id,
                         personality_id=self.active_personality.id,
+                        plan_think=bool(plan.think),
                     )
                 finally:
                     self.agent.unsubscribe(_on_agent_ev)
@@ -1238,6 +1534,7 @@ class JarvisEngine:
                 identity=current_identity,
                 temporary=temporary,
                 on_tool_status=on_tool_status,
+                has_attachments=bool(attachment_context),
             )
             if direct_action is not None:
                 reply_text, d_tools, d_approval = direct_action
@@ -1268,6 +1565,19 @@ class JarvisEngine:
                 )
                 return
 
+        if plan.greeting is not None:
+            await self.sessions.append_message(session.session_id, "assistant", plan.greeting)
+            yield EngineStreamEvent(
+                session_id=session.session_id, content=plan.greeting, done=False,
+                assistant_name=current_identity.assistant_name, model=LOCAL_GREETING,
+            )
+            yield EngineStreamEvent(
+                session_id=session.session_id, content="", done=True,
+                assistant_name=current_identity.assistant_name, model=LOCAL_GREETING,
+                message_count=session.message_count,
+            )
+            return
+
         retrieved = (
             await self.memory.search(cleaned, limit=self.settings.memory_max_retrieved)
             if self.memory.is_enabled
@@ -1291,7 +1601,7 @@ class JarvisEngine:
             async for chunk in self.ollama.chat_stream(
                 messages=working_messages,
                 options=options,
-                think=think,
+                think=plan.think,
                 tools=ollama_tools,
             ):
                 if chunk.tool_calls:

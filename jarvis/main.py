@@ -37,6 +37,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
         logger.info("Initializing %s v%s...", engine.identity.assistant_name, __version__)
         await engine.startup_check()
+        bridge.schedule_prewarm(delay_seconds=0.8)
 
         watchdog_task: Optional[asyncio.Task] = None
         parent_pid_raw = os.environ.get("JARVIS_PARENT_PID", "").strip()

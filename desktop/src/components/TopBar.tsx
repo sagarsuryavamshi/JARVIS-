@@ -1,15 +1,28 @@
-import { Menu, MessageSquare, Orbit, Settings, X } from "lucide-react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  Activity,
+  Brain,
+  Eye,
+  MessageSquare,
+  Orbit,
+  PanelLeft,
+  PanelLeftClose,
+  PictureInPicture2,
+  Settings,
+  X,
+} from "lucide-react";
+import { isTauriEnv, switchAppMode } from "../floating/floatingStore";
 import {
   useAssistant,
   useBackend,
   useConversation,
   usePersonality,
 } from "../hooks/useAssistant";
-import type { ReducedMotionPreference } from "../types/assistant";
+import { useAssistantStore } from "../stores/assistantStore";
 
 export function TopBar() {
   const { personality, personalities, switchPersonality } = usePersonality();
-  const { connected, info, ollama, retryConnection } = useBackend();
+  const { connected } = useBackend();
   const { messages } = useConversation();
   const {
     interfaceMode,
@@ -18,13 +31,12 @@ export function TopBar() {
     setSidebarOpen,
     settingsOpen,
     setSettingsOpen,
-    starsEnabled,
-    setStarsEnabled,
-    reducedMotionPref,
-    setReducedMotionPref,
-    preferences,
-    updatePreferences,
   } = useAssistant();
+  const activeDashboard = useAssistantStore((s) => s.activeDashboard);
+  const setActiveDashboard = useAssistantStore((s) => s.setActiveDashboard);
+  const pendingApproval = useAssistantStore((s) => s.pendingApproval);
+  const taskRunning = useAssistantStore((s) => s.taskRunning);
+  const floatingEnabled = useAssistantStore((s) => s.appSettings?.floating.enabled ?? true);
 
   const isFriday = personality.id.toLowerCase() === "friday";
 
@@ -38,20 +50,43 @@ export function TopBar() {
   };
 
   return (
-    <header className="relative z-20 flex items-center justify-between px-6 pt-7 pb-3 select-none">
+    <header
+      data-tauri-drag-region
+      onMouseDown={(e) => {
+        if (e.button !== 0 || !isTauriEnv()) return;
+        const target = e.target as HTMLElement | null;
+        if (target?.closest('button, input, select, textarea, a, [data-no-drag="true"]')) {
+          return;
+        }
+        void getCurrentWindow().startDragging().catch(() => {});
+      }}
+      onDoubleClick={(e) => {
+        if (!isTauriEnv()) return;
+        const target = e.target as HTMLElement | null;
+        if (target?.closest('button, input, select, textarea, a, [data-no-drag="true"]')) {
+          return;
+        }
+        void getCurrentWindow().toggleMaximize().catch(() => {});
+      }}
+      className="relative z-20 flex items-center justify-between px-6 pt-7 pb-3 select-none"
+    >
       {/* Left: Conversation History Sidebar Trigger + Quick Mode Toggle */}
       <div className="flex items-center gap-2">
         <button
           type="button"
-          aria-label="Toggle conversations sidebar"
-          title="Conversations (Cmd+K)"
+          aria-label={sidebarOpen ? "Close sidebar" : "Open sidebar"}
+          title={sidebarOpen ? "Hide sidebar (Cmd+K)" : "Open sidebar (Cmd+K)"}
           onClick={() => {
             setSidebarOpen(!sidebarOpen);
             setSettingsOpen(false);
           }}
-          className="p-2.5 rounded-full text-neutral-400 hover:text-white hover:bg-neutral-900 transition-colors cursor-pointer"
+          className={`p-2 rounded-xl transition-colors cursor-pointer ${
+            sidebarOpen
+              ? "bg-white/10 text-white"
+              : "text-neutral-400 hover:text-white hover:bg-neutral-900"
+          }`}
         >
-          <Menu size={18} />
+          {sidebarOpen ? <PanelLeftClose size={17} /> : <PanelLeft size={17} />}
         </button>
 
         {(interfaceMode === "chat" || messages.length > 0) && (
@@ -94,11 +129,71 @@ export function TopBar() {
         {personality.assistant_name}
       </button>
 
-      {/* Right: Settings */}
-      <div className="relative">
+      {/* Right: Dashboards, Floating Mode Trigger + Settings */}
+      <div className="relative flex items-center gap-1">
+        {(
+          [
+            { id: "memory", title: "Memory Management", icon: Brain },
+            { id: "vision", title: "Computer Vision", icon: Eye },
+            { id: "tasks", title: "Live Agent Activity", icon: Activity },
+          ] as const
+        ).map(({ id, title, icon: Icon }) => {
+          const isOpen = activeDashboard === id;
+          const alertDot = id === "tasks" && (Boolean(pendingApproval) || taskRunning);
+          return (
+            <button
+              key={id}
+              type="button"
+              title={title}
+              aria-label={title}
+              onClick={() => {
+                setSettingsOpen(false);
+                setSidebarOpen(false);
+                setActiveDashboard(isOpen ? null : id);
+              }}
+              className={`relative p-2 rounded-full transition-colors cursor-pointer ${
+                isOpen
+                  ? "bg-white/10 text-white"
+                  : "text-neutral-400 hover:text-white hover:bg-neutral-900"
+              }`}
+            >
+              <Icon size={15} />
+              {alertDot && (
+                <span
+                  className={`absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full ${
+                    pendingApproval ? "bg-amber-400" : isFriday ? "bg-pink-400" : "bg-sky-400"
+                  }`}
+                />
+              )}
+            </button>
+          );
+        })}
+
+        <button
+          type="button"
+          disabled={!floatingEnabled}
+          title={
+            floatingEnabled
+              ? "Switch to Floating Assistant (⌥J)"
+              : "Floating Assistant is disabled in Settings"
+          }
+          aria-label="Switch to floating assistant"
+          onClick={() => {
+            if (!floatingEnabled) return;
+            setSettingsOpen(false);
+            setSidebarOpen(false);
+            void switchAppMode("floating");
+          }}
+          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-[11px] text-neutral-400 hover:text-white hover:bg-neutral-900 border border-transparent hover:border-neutral-800 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+        >
+          <PictureInPicture2 size={14} />
+          <span className="hidden sm:inline">Float</span>
+        </button>
+
         <button
           type="button"
           aria-label="Settings"
+          title="Settings (⌘,)"
           onClick={() => {
             setSettingsOpen(!settingsOpen);
             setSidebarOpen(false);
@@ -107,136 +202,6 @@ export function TopBar() {
         >
           {settingsOpen ? <X size={18} /> : <Settings size={18} />}
         </button>
-
-        {settingsOpen && (
-          <div className="absolute right-0 mt-2 w-80 rounded-2xl bg-neutral-950/95 backdrop-blur-xl border border-neutral-800/80 p-4 shadow-2xl text-xs space-y-3">
-            <div className="text-[11px] uppercase tracking-widest text-neutral-500">
-              Runtime Status
-            </div>
-
-            <div className="flex items-center justify-between text-neutral-300">
-              <span>Python Backend</span>
-              <span className={connected ? "text-emerald-400" : "text-rose-400"}>
-                {connected ? "Connected" : "Disconnected"}
-              </span>
-            </div>
-
-            <div className="flex items-center justify-between text-neutral-300">
-              <span>Ollama ({ollama.model})</span>
-              <span className={ollama.reachable ? "text-emerald-400" : "text-amber-400"}>
-                {ollama.reachable ? "Online" : "Offline"}
-              </span>
-            </div>
-
-            {info?.pid && (
-              <div className="flex items-center justify-between text-neutral-500">
-                <span>Backend PID / Port</span>
-                <span>
-                  {info.pid} / {info.port}
-                </span>
-              </div>
-            )}
-
-            <div className="h-px bg-neutral-800/80" />
-
-            <div className="text-[11px] uppercase tracking-widest text-neutral-500">
-              Chat & Interface
-            </div>
-
-            <div className="flex items-center justify-between text-neutral-300">
-              <span>Restore Last Chat</span>
-              <input
-                type="checkbox"
-                checked={preferences.restore_last_conversation}
-                onChange={(e) =>
-                  void updatePreferences({ restore_last_conversation: e.target.checked })
-                }
-                className="accent-sky-400 cursor-pointer"
-              />
-            </div>
-
-            <div className="flex items-center justify-between text-neutral-300">
-              <span>Auto-read Typed Replies</span>
-              <input
-                type="checkbox"
-                checked={preferences.auto_speak_replies}
-                onChange={(e) =>
-                  void updatePreferences({ auto_speak_replies: e.target.checked })
-                }
-                className="accent-sky-400 cursor-pointer"
-              />
-            </div>
-
-            <div className="flex items-center justify-between text-neutral-300">
-              <span>Show Timestamps</span>
-              <input
-                type="checkbox"
-                checked={preferences.show_timestamps}
-                onChange={(e) =>
-                  void updatePreferences({ show_timestamps: e.target.checked })
-                }
-                className="accent-sky-400 cursor-pointer"
-              />
-            </div>
-
-            <div className="flex items-center justify-between text-neutral-300">
-              <span>Starfield Background</span>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={starsEnabled}
-                aria-label="Toggle starfield background"
-                onClick={() => setStarsEnabled(!starsEnabled)}
-                className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors duration-500 cursor-pointer ${
-                  starsEnabled ? (isFriday ? "bg-pink-500" : "bg-sky-600") : "bg-neutral-800"
-                }`}
-              >
-                <span
-                  className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
-                    starsEnabled ? "translate-x-4.5" : "translate-x-1"
-                  }`}
-                />
-              </button>
-            </div>
-
-            <div className="flex items-center justify-between text-neutral-300 gap-2">
-              <span>Motion</span>
-              <div className="flex items-center rounded-lg bg-neutral-900 p-0.5 text-[11px]">
-                {(
-                  [
-                    ["auto", "Auto"],
-                    ["reduced", "Reduced"],
-                    ["full", "Full"],
-                  ] as Array<[ReducedMotionPreference, string]>
-                ).map(([value, label]) => (
-                  <button
-                    key={value}
-                    type="button"
-                    onClick={() => setReducedMotionPref(value)}
-                    className={`px-2 py-1 rounded-md transition-colors cursor-pointer ${
-                      reducedMotionPref === value
-                        ? "bg-neutral-700 text-white"
-                        : "text-neutral-400 hover:text-white"
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => {
-                retryConnection();
-                setSettingsOpen(false);
-              }}
-              className="w-full py-2 rounded-xl bg-neutral-900 hover:bg-neutral-800 text-neutral-200 transition-colors cursor-pointer"
-            >
-              Reconnect / Restart Backend
-            </button>
-          </div>
-        )}
       </div>
     </header>
   );

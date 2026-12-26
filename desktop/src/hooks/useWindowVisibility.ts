@@ -32,11 +32,28 @@ export function useWindowVisibility(): boolean {
     document.addEventListener("visibilitychange", onVisibility);
 
     const cleanups: Array<() => void> = [];
+    const timers: number[] = [];
+    const scheduleRefresh = () => {
+      timers.push(window.setTimeout(() => void refresh(), 70));
+      timers.push(window.setTimeout(() => void refresh(), 220));
+    };
     if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
       void listen<boolean>("window-visibility", (ev) => {
         if (active) {
+          const shown = Boolean(ev.payload);
           const docVisible = document.visibilityState === "visible";
-          setVisible(Boolean(ev.payload) && docVisible);
+          setVisible(shown && docVisible);
+          if (shown) scheduleRefresh();
+        }
+      }).then((unlisten) => {
+        if (active) cleanups.push(unlisten);
+        else unlisten();
+      });
+
+      void listen<string>("app-mode-changed", () => {
+        if (active) {
+          void refresh();
+          scheduleRefresh();
         }
       }).then((unlisten) => {
         if (active) cleanups.push(unlisten);
@@ -50,8 +67,9 @@ export function useWindowVisibility(): boolean {
         if (active) cleanups.push(unlisten);
         else unlisten();
       });
-      void win.onFocusChanged(() => {
+      void win.onFocusChanged(({ payload: focused }) => {
         void refresh();
+        if (focused) scheduleRefresh();
       }).then((unlisten) => {
         if (active) cleanups.push(unlisten);
         else unlisten();
@@ -63,6 +81,9 @@ export function useWindowVisibility(): boolean {
     return () => {
       active = false;
       document.removeEventListener("visibilitychange", onVisibility);
+      for (const tid of timers) {
+        window.clearTimeout(tid);
+      }
       for (const fn of cleanups) {
         try {
           fn();

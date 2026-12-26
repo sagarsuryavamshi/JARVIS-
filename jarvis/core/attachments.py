@@ -22,8 +22,8 @@ from jarvis.vision.models import VisualSource
 
 logger = logging.getLogger("jarvis.attachments")
 
-IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
-DOCUMENT_EXTENSIONS = {".pdf", ".txt", ".md", ".markdown", ".docx", ".csv"}
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff", ".tif", ".heic", ".heif"}
+DOCUMENT_EXTENSIONS = {".pdf", ".txt", ".md", ".markdown", ".docx", ".csv", ".pptx", ".ppt"}
 CODE_EXTENSIONS = {
     ".py": "python",
     ".c": "c",
@@ -65,7 +65,8 @@ def classify_extension(filename: str) -> Tuple[str, str, str]:
         return ext, "code", CODE_EXTENSIONS[ext]
     raise ValueError(
         f"Unsupported file format '{ext or 'unknown'}'. "
-        "Supported formats: PNG, JPEG, WebP images; PDF, TXT, MD, DOCX, CSV documents; "
+        "Supported formats: PNG, JPEG, WebP, GIF, BMP, TIFF, HEIC images; "
+        "PDF, PPTX, PPT, TXT, MD, DOCX, CSV documents; "
         "and Python, C/C++, Java, JS/TS, HTML/CSS, SQL, Bash, Rust, JSON source files."
     )
 
@@ -243,6 +244,19 @@ class AttachmentManager:
 
     def _inspect_staged(self, item: StagedAttachment) -> None:
         if item.kind == "image":
+            if item.ext in {".heic", ".heif"}:
+                import subprocess
+
+                png_path = item.local_path.with_suffix(".png")
+                proc = subprocess.run(
+                    ["/usr/bin/sips", "-s", "format", "png", str(item.local_path), "--out", str(png_path)],
+                    capture_output=True,
+                    check=False,
+                )
+                if proc.returncode == 0 and png_path.exists():
+                    item.local_path.unlink(missing_ok=True)
+                    item.local_path = png_path
+                    item.ext = ".png"
             with Image.open(item.local_path) as img:
                 rgb = img.convert("RGB")
                 item.width, item.height = rgb.size
@@ -297,6 +311,44 @@ class AttachmentManager:
             joined = "\n\n".join(parts).strip()
             if not joined:
                 meta["warning"] = "DOCX document contains no readable paragraph or table text."
+            return joined, meta
+
+        if ext == ".pptx":
+            import zipfile
+            import xml.etree.ElementTree as ET
+
+            slides_out: List[str] = []
+            with zipfile.ZipFile(path, "r") as zf:
+                slide_names = [
+                    n for n in zf.namelist()
+                    if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)
+                ]
+                slide_names.sort(
+                    key=lambda n: int(re.search(r"slide(\d+)\.xml$", n).group(1))
+                )
+                meta["page_count"] = len(slide_names)
+                for idx, sname in enumerate(slide_names, start=1):
+                    root = ET.fromstring(zf.read(sname))
+                    texts = [t.text.strip() for t in root.iter() if t.tag.endswith("}t") and t.text and t.text.strip()]
+                    if texts:
+                        slides_out.append(f"[Slide {idx}/{len(slide_names)}]\n" + "\n".join(texts))
+            joined = "\n\n".join(slides_out).strip()
+            if not joined:
+                meta["warning"] = "PPTX presentation contains no extractable slide text."
+            return joined, meta
+
+        if ext == ".ppt":
+            import subprocess
+
+            proc = subprocess.run(
+                ["/usr/bin/textutil", "-convert", "txt", "-stdout", str(path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            joined = (proc.stdout or "").strip() if proc.returncode == 0 else ""
+            if not joined:
+                meta["warning"] = "Legacy .ppt file could not be extracted cleanly; saving as .pptx gives best results."
             return joined, meta
 
         if ext == ".csv":

@@ -7,10 +7,13 @@ Qwen3:8b (Q4_K_M, ~5.2 GB weights) via local Ollama.
 from __future__ import annotations
 
 from functools import lru_cache
+from pathlib import Path
 from typing import Any, Dict, Literal, Optional, Union
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from jarvis.platform.paths import ensure_standalone_layout, is_standalone_runtime, resolve_app_paths
 
 
 class Settings(BaseSettings):
@@ -44,6 +47,8 @@ class Settings(BaseSettings):
     top_k: int = Field(default=40, ge=1, le=200)
     repeat_penalty: float = Field(default=1.1, ge=0.5, le=2.0)
     think: bool = False
+    adaptive_thinking: bool = True
+    response_timings: bool = False
 
     # Conversation context & session limits
     max_history_tokens: int = Field(default=6000, ge=512, le=32768)
@@ -52,14 +57,30 @@ class Settings(BaseSettings):
     max_sessions: int = Field(default=50, ge=1, le=1000)
 
     # Phase 2: Local Voice Interaction (16 GB unified memory optimized)
-    whisper_model: str = "base.en"
+    whisper_model: str = "vaani-1-asr"
     whisper_models_dir: str = "models/whisper"
     whisper_threads: int = Field(default=4, ge=1, le=16)
+    whisper_initial_prompt: str = (
+        "JARVIS, FRIDAY, Hey Jarvis, Hey Friday, Sagar, macOS, Bluetooth, Wi-Fi, "
+        "Spotify, Google Chrome, YouTube, chalu karo, band karo."
+    )
 
     kokoro_model_path: str = "models/kokoro/kokoro-v1.0.onnx"
     kokoro_voices_path: str = "models/kokoro/voices-v1.0.bin"
     kokoro_voice_override: Optional[str] = None
     tts_fallback_macos_voice: str = "Daniel"
+
+    # Phase 9.12: Natural & Expressive Local TTS Engines
+    tts_engine: str = "auto"  # auto | qwen3-tts | chatterbox | kokoro | macos
+    tts_performance_mode: str = "balanced"  # balanced | max_quality | low_latency | low_memory
+    tts_expression_intensity: float = Field(default=0.55, ge=0.0, le=1.0)
+    tts_natural_expressions: bool = True
+    tts_auto_language: bool = True
+    qwen3_tts_model_path: str = "models/tts/qwen3-tts-0.6b-customvoice-8bit"
+    chatterbox_model_path: str = "models/tts/chatterbox-multilingual-v3-8bit"
+    tts_worker_python: str = ".venv-tts/bin/python"
+    tts_idle_unload_seconds: float = Field(default=180.0, ge=15.0, le=3600.0)
+    tts_refs_dir: str = "data/tts_refs"
 
     silero_vad_model_path: str = "models/vad/silero_vad.onnx"
     vad_threshold: float = Field(default=0.5, ge=0.05, le=0.95)
@@ -157,6 +178,7 @@ class Settings(BaseSettings):
     # Phase 9.6: Desktop Multi-Conversation Storage & Attachments
     conversations_db_path: str = "data/conversations.db"
     attachments_dir: str = "data/attachments"
+    desktop_settings_path: str = "data/desktop_settings.json"
     max_attachment_size_mb: int = Field(default=15, ge=1, le=100)
     max_attachment_text_chars: int = Field(default=14000, ge=1000, le=60000)
 
@@ -180,6 +202,47 @@ class Settings(BaseSettings):
         if upper not in allowed:
             raise ValueError(f"log_level must be one of {sorted(allowed)}")
         return upper
+
+    @model_validator(mode="after")
+    def _resolve_standalone_paths(self) -> "Settings":
+        """When running standalone (`JARVIS_USE_OS_DIRS=1` or bundled Resources), map default relative paths cleanly."""
+        if not is_standalone_runtime():
+            return self
+        paths = resolve_app_paths(bundled_mode=True)
+        ensure_standalone_layout(paths)
+
+        def _remap(cur: str, prefix: str, target_root: Path) -> str:
+            if cur.startswith(prefix) and not Path(cur).is_absolute():
+                return str(target_root / cur[len(prefix) :])
+            return cur
+
+        self.identity_config_path = _remap(self.identity_config_path, "config/", paths.config_dir)
+        self.personalities_config_path = _remap(self.personalities_config_path, "config/", paths.config_dir)
+
+        for attr in (
+            "whisper_models_dir",
+            "kokoro_model_path",
+            "kokoro_voices_path",
+            "silero_vad_model_path",
+            "kws_model_dir",
+            "speaker_model_path",
+            "qwen3_tts_model_path",
+            "chatterbox_model_path",
+        ):
+            setattr(self, attr, _remap(getattr(self, attr), "models/", paths.models_dir))
+
+        for attr in (
+            "speaker_profile_path",
+            "memory_db_path",
+            "agent_db_path",
+            "conversations_db_path",
+            "attachments_dir",
+            "desktop_settings_path",
+            "tts_refs_dir",
+        ):
+            setattr(self, attr, _remap(getattr(self, attr), "data/", paths.data_dir))
+
+        return self
 
     def ollama_options(self, overrides: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Build the `options` dictionary passed to Ollama's `/api/chat` endpoint."""

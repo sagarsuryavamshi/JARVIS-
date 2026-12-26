@@ -23,15 +23,17 @@ class WhisperSTT:
 
     def __init__(
         self,
-        model_name: str = "base.en",
+        model_name: str = "vaani-1-asr",
         models_dir: str = "models/whisper",
         n_threads: int = 4,
         language: str = "en",
+        initial_prompt: Optional[str] = None,
     ) -> None:
         self.model_name = model_name
         self.models_dir = Path(models_dir)
         self.n_threads = n_threads
         self.language = language
+        self.initial_prompt = initial_prompt
         self._model = None
 
     @property
@@ -107,11 +109,22 @@ class WhisperSTT:
             samples = samples / peak
 
         assert self._model is not None
-        segments = self._model.transcribe(
-            samples,
-            language=self.language if not self.model_name.endswith(".en") else "en",
-            n_threads=self.n_threads,
-        )
+        if self.model_name.endswith(".en"):
+            lang_arg = "en"
+        elif self.language and self.language.lower() in {"en", "hi", "auto"}:
+            # Allow auto-detection for multilingual models like vaani-1-asr unless explicitly pinned
+            lang_arg = "" if self.language.lower() in {"auto", "en"} and "vaani" in self.model_name.lower() else self.language.lower()
+        else:
+            lang_arg = ""
+
+        transcribe_kwargs: dict = {
+            "language": lang_arg,
+            "n_threads": self.n_threads,
+        }
+        if self.initial_prompt:
+            transcribe_kwargs["initial_prompt"] = self.initial_prompt
+
+        segments = self._model.transcribe(samples, **transcribe_kwargs)
         raw_text = " ".join(seg.text.strip() for seg in segments if seg.text).strip()
         cleaned = _ARTIFACT_RE.sub("", raw_text)
         cleaned = " ".join(cleaned.split()).strip()

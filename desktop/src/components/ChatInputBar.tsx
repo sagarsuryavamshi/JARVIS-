@@ -21,6 +21,8 @@ import {
   useConversation,
   usePersonality,
 } from "../hooks/useAssistant";
+import { useAssistantStore } from "../stores/assistantStore";
+import { ComposerSnowCap } from "./WinterSnowEffect";
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -51,6 +53,12 @@ export function ChatInputBar() {
 
   const [uploading, setUploading] = useState(false);
   const [attachError, setAttachError] = useState<string | null>(null);
+  const [voicePending, setVoicePending] = useState(false);
+  const voiceCooldownRef = useRef(0);
+  const enterToSend = useAssistantStore((s) => s.appSettings?.chat.enter_to_send ?? true);
+  const resolvedTheme = useAssistantStore((s) => s.resolvedTheme);
+  const reducedMotionPref = useAssistantStore((s) => s.reducedMotionPref);
+  const isWinterTheme = resolvedTheme === "winter_charcoal";
 
   const isFriday = personality.id.toLowerCase() === "friday";
 
@@ -179,10 +187,17 @@ export function ChatInputBar() {
       )}
 
       <div
-        className={`flex items-end gap-1.5 rounded-3xl bg-neutral-900/90 border border-neutral-800/80 px-3 py-2 transition-colors duration-500 ${
+        className={`relative flex items-end gap-1.5 rounded-3xl border px-3 py-2 transition-colors duration-500 ${
+          isWinterTheme
+            ? "bg-[#303030]/96 border-white/10 shadow-[0_14px_38px_rgba(0,0,0,0.40)]"
+            : "bg-neutral-900/90 border-neutral-800/80"
+        } ${
           isFriday ? "focus-within:border-pink-400/50" : "focus-within:border-sky-400/50"
         }`}
       >
+        {isWinterTheme && (
+          <ComposerSnowCap paused={reducedMotionPref === "reduced"} />
+        )}
         <input
           ref={fileInputRef}
           type="file"
@@ -249,8 +264,10 @@ export function ChatInputBar() {
           onPaste={(e) => void handlePaste(e)}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey) {
-              e.preventDefault();
-              handleSubmit();
+              if (enterToSend || e.metaKey || e.ctrlKey) {
+                e.preventDefault();
+                handleSubmit();
+              }
             }
           }}
           className="flex-1 resize-none bg-transparent text-sm text-white placeholder-neutral-500 focus:outline-none py-1.5 px-1 max-h-[168px] overflow-y-auto thin-scrollbar disabled:opacity-50"
@@ -288,7 +305,7 @@ export function ChatInputBar() {
 
         <button
           type="button"
-          disabled={!connected}
+          disabled={!connected || voicePending}
           aria-label={
             mic.active
               ? "Switch Off Voice Mode (Return to Text Mode)"
@@ -299,8 +316,17 @@ export function ChatInputBar() {
               ? `Voice Activation ON (${personality.wake_phrase}) — Click to switch off to Text Mode`
               : `Text Mode (Voice OFF) — Click to enable Voice Activation (${personality.wake_phrase})`
           }
-          onClick={() => toggleMic(mic.active ? "stop" : "start", false)}
-          className={`p-2 rounded-full border transition-all duration-300 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+          onClick={() => {
+            const now = Date.now();
+            if (now - voiceCooldownRef.current < 500) return;
+            voiceCooldownRef.current = now;
+            setVoicePending(true);
+            toggleMic(mic.active ? "stop" : "start", false);
+            window.setTimeout(() => setVoicePending(false), 500);
+          }}
+          className={`p-2 rounded-full border transition-all duration-300 cursor-pointer disabled:opacity-60 disabled:cursor-wait ${
+            voicePending ? "animate-pulse " : ""
+          }${
             mic.active
               ? "bg-emerald-500/20 text-emerald-300 border-emerald-400/40 hover:bg-emerald-500/30 shadow-[0_0_12px_rgba(16,185,129,0.2)]"
               : "bg-rose-500/20 text-rose-400 border-rose-500/35 hover:bg-rose-500/30"

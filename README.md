@@ -1,8 +1,8 @@
 # J.A.R.V.I.S. / FRIDAY — Local-First Personal AI Assistant
 
-**Completed Phases: 1 (Core Intelligence), Dynamic Identity, 2 (Real-Time Voice), 3 (Multi-Personality & Wake Word), 3.5 (Speaker Verification), 4 (macOS Control & Tools), 5 (Permanent Memory), Cross-Platform Readiness, 6 (Autonomous Agent), 7 & 7.5 (Vision & Unified Voice/Text), 9.1 (Desktop App Foundation), 9.15 (Graphics Foundation), 9.2 (Living 3D Entity & Starfield), 9.3 (Dual Personality Transition), 9.4 (Audio-Reactive FFT Shaders), and 9.6 (Advanced Multimodal Chat & System Controls).** *(Phases 8 and 9.5 remain postponed.)*
+**Completed Phases: 1 (Core Intelligence), Dynamic Identity, 2 (Real-Time Voice), 3 (Multi-Personality & Wake Word), 3.5 (Speaker Verification), 4 (macOS Control & Tools), 5 (Permanent Memory), Cross-Platform Readiness, 6 (Autonomous Agent), 7 & 7.5 (Vision & Unified Voice/Text), and 9.1–9.12 (Full Desktop Experience, Floating Assistant, Dashboards, Personalization, Standalone macOS App, Adaptive Thinking + Vaani-1 ASR, and Natural Multilingual Voice System).** *(Phases 8 and 9.5 remain intentionally deferred.)*
 
-J.A.R.V.I.S. is a 100% local-first personal AI assistant built for Apple Silicon (macOS, 16 GB unified memory) using Python 3.12, FastAPI, Ollama (`qwen3:8b` & `nomic-embed-text`), `whisper.cpp`, `Kokoro-82M`, `Silero VAD`, and `Sherpa-ONNX`. There are **zero paid or external API dependencies**.
+J.A.R.V.I.S. is a 100% local-first personal AI assistant built for Apple Silicon (macOS, 16 GB unified memory) using Python 3.12, FastAPI, Ollama (`qwen3:8b`, `qwen3-vl:4b`, `nomic-embed-text`), `Vaani-1 ASR` (`whisper.cpp`), **Qwen3-TTS 0.6B CustomVoice (MLX)**, **Chatterbox Multilingual v3 (MLX)**, `Kokoro-82M`, `Silero VAD`, and `Sherpa-ONNX`. There are **zero paid or external API dependencies**.
 
 ---
 
@@ -247,19 +247,17 @@ pytest -v -m "not integration"
 - **Seamless Mode Switching & Bluetooth Recovery (`jarvis/cli/chat.py`, `jarvis/voice/pipeline.py`)**: Switch between text chat, wake-word standby (`"Hey Jarvis"` / `"Hey Friday"`), and hands-free mode via slash commands (`/voice`, `/standby`, `/hands-free`) or natural language (`"Switch to voice mode"`, `"Switch to hands-free mode"`, `"Switch to text chat"` / `"Exit voice mode"`), with automatic microphone recovery on Bluetooth HFP stalls.
 - **Visual Agents, Memory, Voice & API**: `observe_screen`, `analyze_image_file`, `camera_control`, `camera_observe`, `visual_click_target` (stale-observation & app-change rejection + `CONFIRMATION_REQUIRED`), `remember_visual_observation` (explicit authorization required), owner-verified voice commands, CLI `/see`, `/vision`, `/camera`, `/gesture`, and `/vision/*` + `/vision/events` SSE endpoints.
 
-### 7. Phase 9.1–9.6: Native Desktop Application, Living 3D Entity & Multimodal Chat (`desktop/`)
-- **Desktop Foundation & Graphics (Phases 9.1, 9.15, 9.2):** Tauri 2 + React + TypeScript + Rust desktop app (`desktop/`) managing the local `.venv` Python backend over an authenticated localhost WebSocket/HTTP bridge (`JARVIS_DESKTOP_TOKEN`), bundled with `Info.plist` macOS TCC usage descriptions (Camera, Microphone, Screen Recording, Automation, Bluetooth). Renders the procedural WebGL 2 `AssistantSky` entity & interactive starfield (`desktop/src/graphics/sky/orb.js`) and pauses rendering when minimized or hidden.
-- **Dual Personalities & Real-Time Audio Reactivity (Phases 9.3–9.4):** Continuous ~1.38s 4-stage visual transformation between J.A.R.V.I.S. and FRIDAY without WebGL remounts, immediate TTS queue flush (`personality_seq`), and 31–40 Hz Hann-windowed `rfft` frequency-band analysis (`jarvis/voice/analyzer.py`) with hardware latency alignment and spring-damped shader motion.
-- **Advanced Chat, Attachments & Verified System Controls (Phase 9.6):**
-  - Dual Immersive ↔ Chat UI with ~500ms GPU compositor orb docking, collapsible conversation sidebar (search, pin, archive, rename, delete, Markdown/TXT export, `Cmd+K` / `Cmd+N`, temporary incognito chats), lazy Markdown + KaTeX + syntax-highlighted code blocks with native macOS save dialogs, edit/regenerate controls, and Read Aloud TTS.
-  - Persistent SQLite conversation store (`data/conversations.db`), local attachment extraction (`jarvis/core/attachments.py`: PNG/JPEG/WebP via Vision OCR/`qwen3-vl:4b`, PDF, DOCX, CSV, code files, drag-and-drop, paste, screen & camera snapshots), red/green Power toggle for Text Mode vs. wake-word Voice Standby, and deterministic macOS app, volume, brightness, connectivity, timer, and alarm execution.
-  - *(Phase 8 background proactivity and Phase 9.5 continuous listening remain postponed for future implementation.)*
-- **Launch Desktop App:**
+### 7. Phase 9.1–9.12: Native Standalone Desktop App, Adaptive Intelligence & Expressive Multilingual Voice (`desktop/`)
+- **Desktop Foundation, Living 3D Entity & Audio Reactivity (Phases 9.1–9.4, 9.15):** Tauri 2 + React + TypeScript + Rust desktop app managing the Python backend over an authenticated localhost WebSocket/HTTP bridge (`JARVIS_DESKTOP_TOKEN`), procedural WebGL 2 `AssistantSky` orb + starfield (`desktop/src/graphics/sky/orb.js`), ~1.38s 4-stage J.A.R.V.I.S. ↔ FRIDAY morphing, and 31–40 Hz Hann-windowed `rfft` audio-reactive shaders.
+- **Multimodal Chat, Floating Assistant & Dashboards (Phases 9.6–9.8):** Dual Immersive ↔ Chat workspace with centered empty-chat greeting & composer, collapsible docked conversation sidebar, lazy Markdown/KaTeX/highlight code blocks, local attachments (images, PDF, DOCX, PPTX, CSV, code, screen & camera snapshots), speech-synced live text streaming during voice replies, transparent floating orb (`64px`–`160px`) with Quick Chat & tray, and **Memory Management**, **Computer Vision**, and **Live Agent Activity** dashboards.
+- **Branding, Themes & Personalization (Phase 9.9):** Official `Jarvis-Friday-Dialogue` branding, 14-section searchable Preferences modal, **Midnight Black**, **Warm Ivory**, **Soft Grey**, **Winter Charcoal** (interactive falling snow & cursor-rolled snowballs), and **System Default** themes, custom orb colours & **Orb Aura** control.
+- **Standalone Apple Silicon App, Adaptive Thinking & Expressive TTS (Phases 9.10–9.12):** Independently launchable `JARVIS.app` (`./desktop/scripts/build_macos_app.sh`) with relocatable Python 3.12 runtime, `~/Library/Application Support/JARVIS/` storage, **Vaani-1 ASR** (`whisper.cpp` Metal) for Indian English/Hindi/Hinglish, **Adaptive Thinking** (`jarvis/core/response_policy.py`), and an isolated `.venv-tts` MLX worker hosting **Qwen3-TTS 0.6B CustomVoice** + **Chatterbox Multilingual v3** alongside **Kokoro-82M ONNX** and macOS native speech fallback. *(Phases 8 and 9.5 remain intentionally deferred.)*
+- **Launch & Build Standalone Desktop App:**
   ```bash
   cd desktop && npm install && npm run tauri dev
-  # Or build and open the bundled macOS .app:
-  cd desktop && npm run tauri build -- --bundles app
-  open desktop/src-tauri/target/release/bundle/macos/J.A.R.V.I.S..app
+  # Or build standalone JARVIS.app with relocatable Python + isolated TTS runtime:
+  ./desktop/scripts/build_macos_app.sh
+  open desktop/src-tauri/target/release/bundle/macos/JARVIS.app
   # Dev-only Phase 9.15 Material Lab comparison (hidden in normal & prod builds):
   cd desktop && npm run dev -- --open "/?graphicsTest=1"
   ```

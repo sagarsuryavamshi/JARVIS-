@@ -146,34 +146,36 @@ export const MessageBubble = memo(function MessageBubble({
             </div>
           </div>
         ) : (
-          <div className="rounded-2xl bg-neutral-900/95 border border-neutral-800/80 px-4 py-2.5 max-w-[78%] text-[14px] leading-relaxed text-neutral-100 whitespace-pre-wrap break-words">
+          <div className="rounded-2xl bg-neutral-900/95 border border-neutral-800/80 px-4 py-2.5 max-w-[78%] text-[1em] leading-relaxed text-neutral-100 whitespace-pre-wrap break-words">
             {message.content}
           </div>
         )}
 
-        <div className="flex items-center gap-2 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity px-1">
+        <div className="flex items-center gap-2 px-1">
           {showTimestamp && (
-            <span className="text-[10px] text-neutral-600">{formatTime(message.timestamp)}</span>
+            <span className="text-[10px] text-neutral-500">{formatTime(message.timestamp)}</span>
           )}
-          <button
-            type="button"
-            onClick={() => void handleCopy()}
-            title="Copy message"
-            className="p-1 rounded text-neutral-500 hover:text-neutral-200 cursor-pointer"
-          >
-            {copied ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setEditDraft(message.content);
-              setEditing(true);
-            }}
-            title="Edit and resend"
-            className="p-1 rounded text-neutral-500 hover:text-neutral-200 cursor-pointer"
-          >
-            <Pencil size={12} />
-          </button>
+          <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+            <button
+              type="button"
+              onClick={() => void handleCopy()}
+              title="Copy message"
+              className="p-1 rounded text-neutral-500 hover:text-neutral-200 cursor-pointer"
+            >
+              {copied ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setEditDraft(message.content);
+                setEditing(true);
+              }}
+              title="Edit and resend"
+              className="p-1 rounded text-neutral-500 hover:text-neutral-200 cursor-pointer"
+            >
+              <Pencil size={12} />
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -203,7 +205,7 @@ export const MessageBubble = memo(function MessageBubble({
         {visibleContent ? (
           <Suspense
             fallback={
-              <div className="text-[14px] leading-[1.62] text-neutral-200 whitespace-pre-wrap">
+              <div className="text-[1em] leading-[1.62] text-neutral-200 whitespace-pre-wrap">
                 {visibleContent}
               </div>
             }

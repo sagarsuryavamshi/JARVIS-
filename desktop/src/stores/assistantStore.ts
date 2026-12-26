@@ -1,10 +1,15 @@
+import { invoke } from "@tauri-apps/api/core";
 import { create } from "zustand";
+import { applyThemeToDocument, isLightThemeId, type ResolvedThemeId } from "../theme/themeEngine";
 import type {
+  AgentToolEvent,
   AttachmentMeta,
   BackendConnectionInfo,
   ChatMessage,
   ConversationSummary,
+  DashboardTab,
   DesktopPreferences,
+  FullAppSettings,
   InterfaceMode,
   MicState,
   OllamaState,
@@ -12,11 +17,14 @@ import type {
   PendingApproval,
   PersonalityProfileSummary,
   ReducedMotionPreference,
+  SettingsCategoryId,
+  SettingsRuntimeInfo,
 } from "../types/assistant";
 
 const STARS_STORAGE_KEY = "jarvis.desktop.stars";
 const REDUCED_STORAGE_KEY = "jarvis.desktop.reducedMotion";
 const PERSONALITY_STORAGE_KEY = "jarvis.desktop.lastPersonality";
+const THEME_STORAGE_KEY = "jarvis.desktop.theme";
 
 const BUILTIN_PROFILES: Record<string, PersonalityProfileSummary> = {
   jarvis: {
@@ -96,6 +104,9 @@ interface AssistantStoreState {
   interfaceMode: InterfaceMode;
   sidebarOpen: boolean;
   settingsOpen: boolean;
+  activeDashboard: DashboardTab | null;
+  agentEvents: AgentToolEvent[];
+  agentTasksVersion: number;
   activeConversationId: string;
   activeConversationTemporary: boolean;
   sessionId: string;
@@ -111,6 +122,20 @@ interface AssistantStoreState {
 
   starsEnabled: boolean;
   reducedMotionPref: ReducedMotionPreference;
+  appSettings: FullAppSettings | null;
+  settingsRuntime: SettingsRuntimeInfo | null;
+  settingsSection: SettingsCategoryId;
+  previewSettings: FullAppSettings | null;
+  previewOrbState: OperationalState | null;
+  resolvedTheme: ResolvedThemeId;
+  initialInterfaceModeApplied: boolean;
+
+  setAppSettings: (cfg: FullAppSettings) => void;
+  setSettingsRuntime: (rt: SettingsRuntimeInfo) => void;
+  setSettingsSection: (cat: SettingsCategoryId) => void;
+  setPreviewSettings: (cfg: FullAppSettings | null) => void;
+  setPreviewOrbState: (st: OperationalState | null) => void;
+  setResolvedTheme: (t: ResolvedThemeId) => void;
 
   setOperationalState: (state: OperationalState) => void;
   setBackendInfo: (info: BackendConnectionInfo) => void;
@@ -125,6 +150,10 @@ interface AssistantStoreState {
   setInterfaceMode: (mode: InterfaceMode) => void;
   setSidebarOpen: (open: boolean) => void;
   setSettingsOpen: (open: boolean) => void;
+  setActiveDashboard: (tab: DashboardTab | null) => void;
+  addAgentEvent: (ev: AgentToolEvent) => void;
+  clearAgentEvents: () => void;
+  bumpAgentTasksVersion: () => void;
   setConversationOpen: (open: boolean) => void;
   setStarsEnabled: (enabled: boolean) => void;
   setReducedMotionPref: (pref: ReducedMotionPreference) => void;
@@ -204,6 +233,9 @@ export const useAssistantStore = create<AssistantStoreState>((set) => ({
   interfaceMode: "immersive",
   sidebarOpen: false,
   settingsOpen: false,
+  activeDashboard: null,
+  agentEvents: [],
+  agentTasksVersion: 0,
   activeConversationId: "desktop",
   activeConversationTemporary: false,
   sessionId: "desktop",
@@ -224,6 +256,75 @@ export const useAssistantStore = create<AssistantStoreState>((set) => ({
 
   starsEnabled: typeof window !== "undefined" ? loadStarsPref() : true,
   reducedMotionPref: typeof window !== "undefined" ? loadReducedPref() : "auto",
+  appSettings: null,
+  settingsRuntime: null,
+  settingsSection: "general",
+  previewSettings: null,
+  previewOrbState: null,
+  initialInterfaceModeApplied: false,
+  resolvedTheme:
+    typeof window !== "undefined"
+      ? applyThemeToDocument(
+          (window.localStorage.getItem(THEME_STORAGE_KEY) as
+            | "midnight_black"
+            | "warm_ivory"
+            | "soft_grey"
+            | "winter_charcoal"
+            | "system") || "midnight_black"
+        )
+      : "midnight_black",
+
+  setAppSettings: (appSettings) => {
+    const resolvedTheme = applyThemeToDocument(appSettings.appearance.theme);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, appSettings.appearance.theme);
+    } catch {
+      // ignore storage error
+    }
+    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      void invoke("emit_sync_event", {
+        eventName: "sync-theme-preview",
+        payload: { theme: appSettings.appearance.theme, settings: appSettings },
+      }).catch(() => {});
+      void invoke("set_floating_enabled", {
+        enabled: appSettings.floating.enabled,
+      }).catch(() => {});
+      void invoke("set_close_behavior", {
+        minimizeToTray: appSettings.general.close_behavior === "minimize_to_tray",
+      }).catch(() => {});
+    }
+    const isLight = isLightThemeId(resolvedTheme);
+    const starCfg = isLight
+      ? appSettings.appearance.light_starlight
+      : appSettings.appearance.dark_starlight;
+    set((prev) => ({
+      appSettings,
+      resolvedTheme,
+      starsEnabled: starCfg.enabled,
+      reducedMotionPref: appSettings.appearance.reduced_motion,
+      interfaceMode: prev.initialInterfaceModeApplied
+        ? prev.interfaceMode
+        : appSettings.chat.default_mode,
+      initialInterfaceModeApplied: true,
+    }));
+  },
+  setSettingsRuntime: (settingsRuntime) => set({ settingsRuntime }),
+  setSettingsSection: (settingsSection) => set({ settingsSection }),
+  setPreviewSettings: (previewSettings) =>
+    set((prev) => {
+      const targetTheme =
+        previewSettings?.appearance.theme || prev.appSettings?.appearance.theme || "midnight_black";
+      const resolvedTheme = applyThemeToDocument(targetTheme);
+      if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+        void invoke("emit_sync_event", {
+          eventName: "sync-theme-preview",
+          payload: { theme: targetTheme, preview: previewSettings },
+        }).catch(() => {});
+      }
+      return { previewSettings, resolvedTheme };
+    }),
+  setPreviewOrbState: (previewOrbState) => set({ previewOrbState }),
+  setResolvedTheme: (resolvedTheme) => set({ resolvedTheme }),
 
   setOperationalState: (operationalState) => set({ operationalState }),
   setBackendInfo: (backendInfo) => set({ backendInfo }),
@@ -239,6 +340,15 @@ export const useAssistantStore = create<AssistantStoreState>((set) => ({
     set({ interfaceMode, conversationOpen: interfaceMode === "chat" }),
   setSidebarOpen: (sidebarOpen) => set({ sidebarOpen }),
   setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
+  setActiveDashboard: (activeDashboard) => set({ activeDashboard }),
+  addAgentEvent: (ev) =>
+    set((prev) => ({
+      agentEvents: [ev, ...prev.agentEvents].slice(0, 100),
+      agentTasksVersion: prev.agentTasksVersion + 1,
+    })),
+  clearAgentEvents: () => set({ agentEvents: [] }),
+  bumpAgentTasksVersion: () =>
+    set((prev) => ({ agentTasksVersion: prev.agentTasksVersion + 1 })),
   setConversationOpen: (open) =>
     set({ conversationOpen: open, interfaceMode: open ? "chat" : "immersive" }),
   setStarsEnabled: (starsEnabled) => {
@@ -415,6 +525,49 @@ export const useAssistantStore = create<AssistantStoreState>((set) => ({
           : prev.speakingMessageId;
       const error =
         payload.error !== undefined ? (payload.error as string | null) : prev.error;
+      const incomingSettings = payload.desktop_settings as FullAppSettings | undefined;
+      let resolvedTheme = prev.resolvedTheme;
+      let appSettings = prev.appSettings;
+      let interfaceMode = prev.interfaceMode;
+      let initialInterfaceModeApplied = prev.initialInterfaceModeApplied;
+      if (incomingSettings && !prev.previewSettings) {
+        appSettings = incomingSettings;
+        resolvedTheme = applyThemeToDocument(incomingSettings.appearance.theme);
+        if (!initialInterfaceModeApplied) {
+          interfaceMode = incomingSettings.chat.default_mode;
+          initialInterfaceModeApplied = true;
+        }
+        try {
+          window.localStorage.setItem(THEME_STORAGE_KEY, incomingSettings.appearance.theme);
+        } catch {
+          // ignore
+        }
+        if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+          void invoke("set_floating_enabled", {
+            enabled: incomingSettings.floating.enabled,
+          }).catch(() => {});
+          void invoke("set_close_behavior", {
+            minimizeToTray: incomingSettings.general.close_behavior === "minimize_to_tray",
+          }).catch(() => {});
+        }
+      }
+
+      if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+        const effCfg = appSettings || prev.appSettings;
+        const statusLabel = !prev.backendConnected
+          ? "Disconnected"
+          : ollama.reachable
+          ? `Ready (${ollama.model})`
+          : "Ollama Offline";
+        void invoke("sync_tray_state", {
+          personalityName: personality.assistant_name,
+          personalityId: personality.id,
+          statusLabel,
+          micActive: mic.active,
+          micMuted: mic.muted,
+          floatingEnabled: effCfg ? effCfg.floating.enabled : true,
+        }).catch(() => {});
+      }
 
       return {
         operationalState: prev.backendConnected ? nextState : prev.operationalState,
@@ -429,6 +582,10 @@ export const useAssistantStore = create<AssistantStoreState>((set) => ({
         pendingApproval,
         speakingMessageId,
         error,
+        appSettings,
+        resolvedTheme,
+        interfaceMode,
+        initialInterfaceModeApplied,
       };
     }),
 
@@ -436,6 +593,9 @@ export const useAssistantStore = create<AssistantStoreState>((set) => ({
     set((prev) => {
       const cid = conversationId || prev.activeConversationId;
       const list = prev.messagesByConversation[cid] || [];
+      if (list.some((m) => m.id === id)) {
+        return prev;
+      }
       const updated = [
         ...list,
         {

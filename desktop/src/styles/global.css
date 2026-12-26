@@ -4,8 +4,14 @@
 
 :root {
   color-scheme: dark;
-  background-color: #03050a;
-  color: #ffffff;
+  --j-bg: #03050a;
+  --j-bg-secondary: #090c14;
+  --j-surface: #0d111a;
+  --j-border: rgba(255, 255, 255, 0.10);
+  --j-text: #ffffff;
+  --j-text-muted: #a3a3a3;
+  background-color: var(--j-bg);
+  color: var(--j-text);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", system-ui, sans-serif;
 }
 
@@ -16,8 +22,17 @@ body,
   width: 100%;
   margin: 0;
   padding: 0;
-  background-color: #03050a;
+  background-color: var(--j-bg);
+  color: var(--j-text);
   overflow: hidden;
+  transition: background-color 360ms ease, color 360ms ease, border-color 360ms ease;
+}
+
+html.jarvis-floating,
+html.jarvis-floating body,
+html.jarvis-floating #root {
+  background: transparent !important;
+  background-color: transparent !important;
 }
 
 @keyframes jarvis-breathe {
@@ -127,4 +142,234 @@ body,
   overflow-x: auto;
   overflow-y: hidden;
   padding: 0.35rem 0;
+}
+
+/* Winter Charcoal: exact neutral matte charcoal gray (#191919 main / #303030 composer / #222221 sidebar) */
+html[data-theme="winter_charcoal"] .bg-\[\#03050a\],
+html[data-theme="winter_charcoal"] .bg-\[\#090c14\]\/94 {
+  background-color: var(--j-bg) !important;
+  color: var(--j-text) !important;
+}
+
+html[data-theme="winter_charcoal"] .bg-neutral-950,
+html[data-theme="winter_charcoal"] .bg-neutral-950\/95,
+html[data-theme="winter_charcoal"] .bg-neutral-950\/94,
+html[data-theme="winter_charcoal"] .bg-neutral-950\/92,
+html[data-theme="winter_charcoal"] .bg-neutral-950\/90,
+html[data-theme="winter_charcoal"] .bg-neutral-950\/85,
+html[data-theme="winter_charcoal"] .bg-neutral-950\/70 {
+  background-color: rgba(34, 34, 33, 0.96) !important;
+}
+
+html[data-theme="winter_charcoal"] .bg-neutral-900,
+html[data-theme="winter_charcoal"] .bg-neutral-900\/95,
+html[data-theme="winter_charcoal"] .bg-neutral-900\/90,
+html[data-theme="winter_charcoal"] .bg-neutral-900\/85,
+html[data-theme="winter_charcoal"] .bg-neutral-900\/80,
+html[data-theme="winter_charcoal"] .bg-neutral-900\/75,
+html[data-theme="winter_charcoal"] .bg-neutral-900\/70,
+html[data-theme="winter_charcoal"] .bg-neutral-900\/60,
+html[data-theme="winter_charcoal"] .bg-neutral-900\/55 {
+  background-color: rgba(48, 48, 48, 0.95) !important;
+}
+
+html[data-theme="winter_charcoal"] .border-neutral-800,
+html[data-theme="winter_charcoal"] .border-neutral-800\/90,
+html[data-theme="winter_charcoal"] .border-neutral-800\/85,
+html[data-theme="winter_charcoal"] .border-neutral-800\/80,
+html[data-theme="winter_charcoal"] .border-neutral-800\/75,
+html[data-theme="winter_charcoal"] .border-neutral-700 {
+  border-color: rgba(255, 255, 255, 0.10) !important;
+}
+
+html[data-theme="winter_charcoal"] .from-\[\#03050a\],
+html[data-theme="winter_charcoal"] .via-\[\#03050a\]\/85 {
+  --tw-gradient-from: #191919 var(--tw-gradient-from-position) !important;
+  --tw-gradient-via: rgba(25, 25, 25, 0.85) var(--tw-gradient-via-position) !important;
+}
+
+/* Light themes: Warm Ivory & Soft Grey editorial refinement across all surfaces */
+html[data-theme="warm_ivory"] .bg-\[\#03050a\],
+html[data-theme="soft_grey"] .bg-\[\#03050a\] {
+  background-color: var(--j-bg) !important;
+  color: var(--j-text) !important;
+}
+
+html[data-theme="warm_ivory"] .bg-black\/70,
+html[data-theme="warm_ivory"] .bg-black\/60,
+html[data-theme="warm_ivory"] .bg-black\/50,
+html[data-theme="warm_ivory"] .bg-black\/45,
+html[data-theme="warm_ivory"] .bg-black\/25,
+html[data-theme="warm_ivory"] .bg-neutral-950\/95,
+html[data-theme="warm_ivory"] .bg-neutral-950\/94,
+html[data-theme="warm_ivory"] .bg-neutral-950\/92,
+html[data-theme="warm_ivory"] .bg-neutral-950\/90,
+html[data-theme="warm_ivory"] .bg-neutral-950\/85,
+html[data-theme="warm_ivory"] .bg-neutral-950\/70,
+html[data-theme="warm_ivory"] .bg-neutral-950,
+html[data-theme="soft_grey"] .bg-black\/70,
+html[data-theme="soft_grey"] .bg-black\/60,
+html[data-theme="soft_grey"] .bg-black\/50,
+html[data-theme="soft_grey"] .bg-black\/45,
+html[data-theme="soft_grey"] .bg-black\/25,
+html[data-theme="soft_grey"] .bg-neutral-950\/95,
+html[data-theme="soft_grey"] .bg-neutral-950\/94,
+html[data-theme="soft_grey"] .bg-neutral-950\/92,
+html[data-theme="soft_grey"] .bg-neutral-950\/90,
+html[data-theme="soft_grey"] .bg-neutral-950\/85,
+html[data-theme="soft_grey"] .bg-neutral-950\/70,
+html[data-theme="soft_grey"] .bg-neutral-950 {
+  background-color: color-mix(in srgb, var(--j-bg) 94%, transparent) !important;
+  color: var(--j-text);
+}
+
+html[data-theme="warm_ivory"] .bg-neutral-900\/95,
+html[data-theme="warm_ivory"] .bg-neutral-900\/90,
+html[data-theme="warm_ivory"] .bg-neutral-900\/85,
+html[data-theme="warm_ivory"] .bg-neutral-900\/80,
+html[data-theme="warm_ivory"] .bg-neutral-900\/75,
+html[data-theme="warm_ivory"] .bg-neutral-900\/70,
+html[data-theme="warm_ivory"] .bg-neutral-900\/60,
+html[data-theme="warm_ivory"] .bg-neutral-900\/55,
+html[data-theme="warm_ivory"] .bg-neutral-900\/45,
+html[data-theme="warm_ivory"] .bg-neutral-900\/40,
+html[data-theme="warm_ivory"] .bg-neutral-900,
+html[data-theme="warm_ivory"] .bg-neutral-800\/90,
+html[data-theme="warm_ivory"] .bg-neutral-800,
+html[data-theme="soft_grey"] .bg-neutral-900\/95,
+html[data-theme="soft_grey"] .bg-neutral-900\/90,
+html[data-theme="soft_grey"] .bg-neutral-900\/85,
+html[data-theme="soft_grey"] .bg-neutral-900\/80,
+html[data-theme="soft_grey"] .bg-neutral-900\/75,
+html[data-theme="soft_grey"] .bg-neutral-900\/70,
+html[data-theme="soft_grey"] .bg-neutral-900\/60,
+html[data-theme="soft_grey"] .bg-neutral-900\/55,
+html[data-theme="soft_grey"] .bg-neutral-900\/45,
+html[data-theme="soft_grey"] .bg-neutral-900\/40,
+html[data-theme="soft_grey"] .bg-neutral-900,
+html[data-theme="soft_grey"] .bg-neutral-800\/90,
+html[data-theme="soft_grey"] .bg-neutral-800 {
+  background-color: var(--j-surface) !important;
+  box-shadow: 0 1px 2px rgba(24, 24, 20, 0.04);
+}
+
+html[data-theme="warm_ivory"] .bg-white\/\[0\.06\],
+html[data-theme="warm_ivory"] .bg-white\/\[0\.05\],
+html[data-theme="warm_ivory"] .bg-white\/15,
+html[data-theme="warm_ivory"] .bg-white\/12,
+html[data-theme="warm_ivory"] .bg-white\/10,
+html[data-theme="warm_ivory"] .bg-white\/8,
+html[data-theme="warm_ivory"] .bg-white\/6,
+html[data-theme="soft_grey"] .bg-white\/\[0\.06\],
+html[data-theme="soft_grey"] .bg-white\/\[0\.05\],
+html[data-theme="soft_grey"] .bg-white\/15,
+html[data-theme="soft_grey"] .bg-white\/12,
+html[data-theme="soft_grey"] .bg-white\/10,
+html[data-theme="soft_grey"] .bg-white\/8,
+html[data-theme="soft_grey"] .bg-white\/6 {
+  background-color: var(--j-bg-secondary) !important;
+}
+
+html[data-theme="warm_ivory"] .border-neutral-800,
+html[data-theme="warm_ivory"] .border-neutral-800\/90,
+html[data-theme="warm_ivory"] .border-neutral-800\/85,
+html[data-theme="warm_ivory"] .border-neutral-800\/80,
+html[data-theme="warm_ivory"] .border-neutral-800\/75,
+html[data-theme="warm_ivory"] .border-neutral-700,
+html[data-theme="warm_ivory"] .border-white\/15,
+html[data-theme="warm_ivory"] .border-white\/12,
+html[data-theme="warm_ivory"] .border-white\/10,
+html[data-theme="soft_grey"] .border-neutral-800,
+html[data-theme="soft_grey"] .border-neutral-800\/90,
+html[data-theme="soft_grey"] .border-neutral-800\/85,
+html[data-theme="soft_grey"] .border-neutral-800\/80,
+html[data-theme="soft_grey"] .border-neutral-800\/75,
+html[data-theme="soft_grey"] .border-neutral-700,
+html[data-theme="soft_grey"] .border-white\/15,
+html[data-theme="soft_grey"] .border-white\/12,
+html[data-theme="soft_grey"] .border-white\/10 {
+  border-color: var(--j-border) !important;
+}
+
+html[data-theme="warm_ivory"] .text-white,
+html[data-theme="warm_ivory"] .text-neutral-100,
+html[data-theme="warm_ivory"] .text-neutral-200,
+html[data-theme="soft_grey"] .text-white,
+html[data-theme="soft_grey"] .text-neutral-100,
+html[data-theme="soft_grey"] .text-neutral-200 {
+  color: var(--j-text) !important;
+}
+
+html[data-theme="warm_ivory"] .text-neutral-300,
+html[data-theme="warm_ivory"] .text-neutral-400,
+html[data-theme="warm_ivory"] .text-neutral-500,
+html[data-theme="soft_grey"] .text-neutral-300,
+html[data-theme="soft_grey"] .text-neutral-400,
+html[data-theme="soft_grey"] .text-neutral-500 {
+  color: var(--j-text-muted) !important;
+}
+
+html[data-theme="warm_ivory"] .text-sky-100,
+html[data-theme="warm_ivory"] .text-sky-200,
+html[data-theme="warm_ivory"] .text-sky-300,
+html[data-theme="soft_grey"] .text-sky-100,
+html[data-theme="soft_grey"] .text-sky-200,
+html[data-theme="soft_grey"] .text-sky-300 {
+  color: #0369a1 !important;
+}
+
+html[data-theme="warm_ivory"] .text-pink-100,
+html[data-theme="warm_ivory"] .text-pink-200,
+html[data-theme="warm_ivory"] .text-pink-300,
+html[data-theme="soft_grey"] .text-pink-100,
+html[data-theme="soft_grey"] .text-pink-200,
+html[data-theme="soft_grey"] .text-pink-300 {
+  color: #be185d !important;
+}
+
+html[data-theme="warm_ivory"] .from-\[\#03050a\],
+html[data-theme="soft_grey"] .from-\[\#03050a\] {
+  --tw-gradient-from: var(--j-bg) var(--tw-gradient-from-position) !important;
+  --tw-gradient-via: color-mix(in srgb, var(--j-bg) 88%, transparent) var(--tw-gradient-via-position) !important;
+}
+
+html[data-theme="warm_ivory"] .thin-scrollbar::-webkit-scrollbar-thumb,
+html[data-theme="soft_grey"] .thin-scrollbar::-webkit-scrollbar-thumb {
+  background: rgba(36, 35, 31, 0.18);
+}
+
+html[data-theme="warm_ivory"] .jarvis-markdown h1,
+html[data-theme="warm_ivory"] .jarvis-markdown h2,
+html[data-theme="warm_ivory"] .jarvis-markdown h3,
+html[data-theme="warm_ivory"] .jarvis-markdown h4,
+html[data-theme="soft_grey"] .jarvis-markdown h1,
+html[data-theme="soft_grey"] .jarvis-markdown h2,
+html[data-theme="soft_grey"] .jarvis-markdown h3,
+html[data-theme="soft_grey"] .jarvis-markdown h4 {
+  color: var(--j-text);
+}
+
+html[data-theme="warm_ivory"] .jarvis-markdown blockquote,
+html[data-theme="soft_grey"] .jarvis-markdown blockquote {
+  border-left-color: var(--j-border);
+  color: var(--j-text-muted);
+}
+
+html[data-theme="warm_ivory"] .jarvis-markdown th,
+html[data-theme="warm_ivory"] .jarvis-markdown td,
+html[data-theme="soft_grey"] .jarvis-markdown th,
+html[data-theme="soft_grey"] .jarvis-markdown td {
+  border-color: var(--j-border);
+}
+
+html[data-theme="warm_ivory"] .jarvis-markdown a,
+html[data-theme="soft_grey"] .jarvis-markdown a {
+  color: #0284c7;
+}
+
+html.jarvis-floating,
+html.jarvis-floating body,
+html.jarvis-floating #root {
+  background: transparent !important;
+  background-color: transparent !important;
 }

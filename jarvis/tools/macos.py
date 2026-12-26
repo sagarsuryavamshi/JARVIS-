@@ -862,9 +862,22 @@ async def _handle_system_info(args: SystemInfoArgs, ctx: ToolContext) -> ToolRes
     )
 
 
+def _music_library_path() -> Path:
+    from jarvis.platform.paths import resolve_app_paths
+
+    paths = resolve_app_paths()
+    user_path = paths.config_dir / "music_library.json"
+    if user_path.is_file():
+        return user_path
+    bundled_path = paths.resources_dir / "config_defaults" / "music_library.json"
+    if bundled_path.is_file():
+        return bundled_path
+    return Path("config/music_library.json")
+
+
 def _lookup_music_library(query: str) -> Optional[Dict[str, str]]:
     """Find a matching saved track or playlist in config/music_library.json."""
-    lib_path = Path("config/music_library.json")
+    lib_path = _music_library_path()
     if not lib_path.is_file():
         return None
     try:
@@ -887,7 +900,7 @@ def _lookup_music_library(query: str) -> Optional[Dict[str, str]]:
 
 def _save_music_library_uri(query: str, uri: str) -> None:
     """Cache resolved spotify_uri on matching track in config/music_library.json."""
-    lib_path = Path("config/music_library.json")
+    lib_path = _music_library_path()
     if not lib_path.is_file():
         return
     try:
@@ -937,9 +950,9 @@ async def _resolve_spotify_track_uri(query: str) -> Optional[str]:
 
 async def _handle_media_control(args: MediaControlArgs, ctx: ToolContext) -> ToolResult:
     if args.action == "list_songs":
-        lib_path = Path("config/music_library.json")
+        lib_path = _music_library_path()
         if not lib_path.is_file():
-            return ToolResult(success=True, output="No saved songs in config/music_library.json.", data={"tracks": []})
+            return ToolResult(success=True, output="No saved songs in music_library.json.", data={"tracks": []})
         data = json.loads(lib_path.read_text(encoding="utf-8"))
         tracks = data.get("tracks", [])
         preview = ", ".join(f"{t['title']} ({t['artist']})" for t in tracks[:15])

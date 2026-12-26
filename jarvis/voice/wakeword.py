@@ -54,6 +54,21 @@ def generate_standby_chime(sample_rate: int = 24000) -> np.ndarray:
     return np.concatenate([tone1, gap, tone2]).astype(np.float32)
 
 
+def generate_thinking_ack_tone(sample_rate: int = 24000, personality_id: str = "jarvis") -> np.ndarray:
+    """Synthesize an ultra-soft warm conversational chime while formulating a spoken reply."""
+    dur = 0.055
+    t = np.linspace(0.0, dur, int(sample_rate * dur), endpoint=False, dtype=np.float32)
+    env = np.sin(np.pi * t / dur).astype(np.float32)
+    if personality_id.strip().lower() == "friday":
+        f1, f2 = 587.33, 783.99  # Warm D5 -> G5
+    else:
+        f1, f2 = 440.00, 554.37  # Calm A4 -> C#5
+    tone1 = 0.065 * (0.85 * np.sin(2.0 * np.pi * f1 * t) + 0.15 * np.sin(4.0 * np.pi * f1 * t)) * env
+    tone2 = 0.065 * (0.85 * np.sin(2.0 * np.pi * f2 * t) + 0.15 * np.sin(4.0 * np.pi * f2 * t)) * env
+    gap = np.zeros(int(sample_rate * 0.015), dtype=np.float32)
+    return np.concatenate([tone1, gap, tone2]).astype(np.float32)
+
+
 class WakeWordDetector:
     """Simultaneously detects multiple personality wake phrases via Sherpa-ONNX KWS."""
 

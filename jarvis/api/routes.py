@@ -35,11 +35,13 @@ from jarvis.api.schemas import (
 from jarvis.core.engine import JarvisEngine
 from jarvis.core.identity import AssistantIdentity
 from jarvis.personality.registry import PersonalityProfile
+from collections import OrderedDict
 from jarvis.tools.security import (
     BlockedActionError,
     ConfirmationRequiredError,
     EmergencyStopActiveError,
     SecurityError,
+    redact_sensitive_args,
 )
 from jarvis.voice.audio import check_audio_devices
 from jarvis.voice.stt import WhisperSTT
@@ -348,7 +350,7 @@ async def list_pending_approvals(
     session_id: Optional[str] = None,
     engine: JarvisEngine = Depends(get_engine),
 ) -> List[dict]:
-    """List pending confirmation requests."""
+    """List pending confirmation requests with sensitive arguments redacted."""
     return [
         {
             "approval_id": a.approval_id,
@@ -357,6 +359,8 @@ async def list_pending_approvals(
             "session_id": a.session_id,
             "expires_at": a.expires_at,
             "approved": a.approved,
+            "arguments": redact_sensitive_args(a.arguments),
+            "risk_level": "CONFIRMATION_REQUIRED",
         }
         for a in engine.tools.approvals.get_pending(session_id=session_id)
     ]
@@ -414,6 +418,60 @@ async def clear_emergency_stop(engine: JarvisEngine = Depends(get_engine)) -> di
     return {"emergency_stop": False}
 
 
+class MemoryCreateBody(BaseModel):
+    content: str = Field(..., min_length=1, max_length=2000)
+    category: str = "personal"
+    ui_category: Optional[str] = None
+    pinned: bool = False
+
+
+class MemoryPatchBody(BaseModel):
+    content: Optional[str] = Field(default=None, min_length=1, max_length=2000)
+    category: Optional[str] = None
+    ui_category: Optional[str] = None
+    pinned: Optional[bool] = None
+
+
+class MemoryBulkDeleteBody(BaseModel):
+    ids: List[str] = Field(default_factory=list)
+
+
+class MemoryClearBody(BaseModel):
+    ui_category: Optional[str] = None
+    all: bool = False
+    confirm: bool = False
+
+
+class MemoryImportBody(BaseModel):
+    memories: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+def _serialize_memory_item(m: Any, score: Optional[float] = None) -> dict:
+    from jarvis.memory.store import infer_ui_category
+
+    meta = getattr(m, "metadata", {}) or {}
+    ui_cat = infer_ui_category(m.category, m.content, meta)
+    out = {
+        "id": m.id,
+        "category": m.category.value,
+        "ui_category": ui_cat,
+        "content": m.content,
+        "source_type": m.source_type,
+        "source_ref": m.source_ref,
+        "personality_id": m.personality_id,
+        "confidence": m.confidence,
+        "importance": m.importance,
+        "is_confirmed": m.is_confirmed,
+        "pinned": bool(meta.get("pinned", False)),
+        "metadata": meta,
+        "created_at": m.created_at,
+        "updated_at": m.updated_at,
+    }
+    if score is not None:
+        out["score"] = round(float(score), 4)
+    return out
+
+
 @router.get("/memory/stats", tags=["memory"])
 async def memory_stats(engine: JarvisEngine = Depends(get_engine)) -> dict:
     """Return persistent memory database statistics."""
@@ -423,7 +481,8 @@ async def memory_stats(engine: JarvisEngine = Depends(get_engine)) -> dict:
 @router.get("/memory", tags=["memory"])
 async def list_memories(
     category: Optional[str] = None,
-    limit: int = 50,
+    ui_category: Optional[str] = None,
+    limit: int = 200,
     engine: JarvisEngine = Depends(get_engine),
 ) -> List[dict]:
     """List active permanent memories."""
@@ -431,75 +490,159 @@ async def list_memories(
 
     cat = MemoryCategory(category) if category else None
     items = await engine.memory.list_memories(category=cat, limit=limit)
-    return [
-        {
-            "id": m.id,
-            "category": m.category.value,
-            "content": m.content,
-            "source_type": m.source_type,
-            "personality_id": m.personality_id,
-            "confidence": m.confidence,
-            "importance": m.importance,
-            "is_confirmed": m.is_confirmed,
-            "updated_at": m.updated_at,
-        }
-        for m in items
-    ]
+    serialized = [_serialize_memory_item(m) for m in items]
+    if ui_category:
+        target = ui_category.strip().lower()
+        serialized = [m for m in serialized if m["ui_category"] == target]
+    return serialized
 
 
 @router.get("/memory/search", tags=["memory"])
 async def search_memories(
     q: str,
-    limit: int = 8,
+    limit: int = 24,
     engine: JarvisEngine = Depends(get_engine),
 ) -> List[dict]:
     """Semantic search across permanent memories."""
-    items = await engine.memory.search(q, limit=limit, min_relevance=0.2)
-    return [
-        {
-            "id": m.id,
-            "category": m.category.value,
-            "content": m.content,
-            "score": round(m.score, 4),
-            "updated_at": m.updated_at,
-        }
-        for m in items
-    ]
+    items = await engine.memory.search(q, limit=limit, min_relevance=0.15)
+    return [_serialize_memory_item(m, score=m.score) for m in items]
 
 
 @router.post("/memory", tags=["memory"])
 async def create_memory(
-    content: str,
+    content: Optional[str] = None,
     category: str = "personal",
+    body: Optional[MemoryCreateBody] = Body(default=None),
     engine: JarvisEngine = Depends(get_engine),
 ) -> dict:
     """Store a new permanent memory."""
     from jarvis.memory.models import MemoryCategory
+    from jarvis.memory.store import UI_MEMORY_CATEGORIES
+
+    raw_content = (body.content if body is not None else content) or ""
+    raw_cat = (body.category if body is not None else category) or "personal"
+    try:
+        cat = MemoryCategory(raw_cat.strip().lower())
+    except ValueError:
+        cat = MemoryCategory.PERSONAL
+
+    meta: Dict[str, Any] = {}
+    if body is not None:
+        if body.ui_category and body.ui_category.strip().lower() in UI_MEMORY_CATEGORIES:
+            meta["ui_category"] = body.ui_category.strip().lower()
+        if body.pinned:
+            meta["pinned"] = True
+
+    was_enabled = engine.memory.is_enabled
+    # Manual dashboard additions are explicitly user-initiated; remember() respects is_enabled.
+    if not raw_content.strip():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Memory content cannot be empty.")
 
     entry, status_msg = await engine.memory.remember(
-        content,
-        category=MemoryCategory(category),
+        raw_content,
+        category=cat,
+        source_type="user_dashboard" if body is not None else "user_explicit",
         personality_id=engine.active_personality.id,
+        importance=0.92 if meta.get("pinned") else 0.72,
+        metadata=meta,
     )
     if entry is None:
+        if not was_enabled:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Automatic memory storage is disabled. Enable memory before adding entries.",
+            )
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=status_msg)
-    return {"id": entry.id, "status": status_msg, "content": entry.content}
+    item = _serialize_memory_item(entry)
+    item["status"] = status_msg
+    return item
 
 
 @router.patch("/memory/{memory_id}", tags=["memory"])
 async def update_memory(
     memory_id: str,
-    content: str,
+    content: Optional[str] = None,
+    body: Optional[MemoryPatchBody] = Body(default=None),
     engine: JarvisEngine = Depends(get_engine),
 ) -> dict:
-    """Edit an existing permanent memory."""
+    """Edit an existing permanent memory content, category, or pinned status."""
+    from jarvis.memory.models import MemoryCategory
+
+    next_content = body.content if (body is not None and body.content is not None) else content
+    next_cat = None
+    if body is not None and body.category:
+        try:
+            next_cat = MemoryCategory(body.category.strip().lower())
+        except ValueError:
+            next_cat = None
     try:
-        updated = await engine.memory.update_memory(memory_id, content)
+        updated = await engine.memory.update_memory_entry(
+            memory_id,
+            content=next_content,
+            category=next_cat,
+            ui_category=body.ui_category if body is not None else None,
+            pinned=body.pinned if body is not None else None,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     if updated is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Memory not found.")
-    return {"id": updated.id, "content": updated.content}
+    return _serialize_memory_item(updated)
+
+
+@router.post("/memory/bulk-delete", tags=["memory"])
+async def bulk_delete_memories(
+    body: MemoryBulkDeleteBody,
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Delete multiple selected memories and their embeddings."""
+    _require_desktop_token(request)
+    deleted = await engine.memory.delete_memories(body.ids)
+    return {"deleted": deleted}
+
+
+@router.post("/memory/clear", tags=["memory"])
+async def clear_memories_dashboard(
+    body: MemoryClearBody,
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Clear selected memory category or all permanent memories (preserving conversation history)."""
+    _require_desktop_token(request)
+    if not body.confirm:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Explicit confirmation is required to clear memories.",
+        )
+    if body.all:
+        cnt = await engine.memory.clear_all_memories_only()
+        return {"cleared": cnt, "scope": "all"}
+    if body.ui_category:
+        cnt = await engine.memory.clear_by_ui_category(body.ui_category)
+        return {"cleared": cnt, "scope": body.ui_category}
+    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Specify ui_category or all=true.")
+
+
+@router.get("/memory/export-json", tags=["memory"])
+async def export_memories_json_payload(
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Return structured JSON export of all memories for download."""
+    _require_desktop_token(request)
+    return await engine.memory.export_memories_payload()
+
+
+@router.post("/memory/import", tags=["memory"])
+async def import_memories_json_payload(
+    body: MemoryImportBody,
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Validate and import JSON memory entries."""
+    _require_desktop_token(request)
+    return await engine.memory.import_memories_payload(body.memories)
 
 
 @router.delete("/memory/{memory_id}", tags=["memory"])
@@ -603,21 +746,40 @@ async def create_agent_task(
 @router.get("/agent/tasks", tags=["agent"])
 async def list_agent_tasks(
     session_id: Optional[str] = None,
-    limit: int = 20,
+    limit: int = 50,
     engine: JarvisEngine = Depends(get_engine),
 ) -> List[dict]:
-    """List persistent multi-step agent tasks."""
+    """List persistent multi-step agent tasks with sensitive arguments redacted."""
+    from jarvis.agent.orchestrator import AgentOrchestrator
+
     tasks = await engine.agent.list_tasks(session_id=session_id, limit=limit)
-    return [t.model_dump() for t in tasks]
+    pending_map = {a.approval_id: a for a in engine.tools.approvals.get_pending()}
+    out = []
+    for t in tasks:
+        d = AgentOrchestrator.sanitize_task_for_api(t)
+        if t.pending_approval_id and t.pending_approval_id in pending_map:
+            ap = pending_map[t.pending_approval_id]
+            d["pending_approval"] = {
+                "approval_id": ap.approval_id,
+                "tool_name": ap.tool_name,
+                "summary": ap.summary,
+                "arguments": redact_sensitive_args(ap.arguments),
+                "risk_level": "CONFIRMATION_REQUIRED",
+                "session_id": ap.session_id,
+            }
+        out.append(d)
+    return out
 
 
 @router.get("/agent/tasks/{task_id}", tags=["agent"])
 async def get_agent_task(task_id: str, engine: JarvisEngine = Depends(get_engine)) -> dict:
     """Inspect an agent task, its plan, step statuses, and execution history."""
+    from jarvis.agent.orchestrator import AgentOrchestrator
+
     task = await engine.agent.get_task(task_id)
     if task is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found.")
-    return task.model_dump()
+    return AgentOrchestrator.sanitize_task_for_api(task)
 
 
 @router.get("/agent/tasks/{task_id}/stream", tags=["agent"])
@@ -653,6 +815,451 @@ async def stream_agent_task(task_id: str, engine: JarvisEngine = Depends(get_eng
             engine.agent.unsubscribe(_cb)
 
     return StreamingResponse(_gen(), media_type="text/event-stream")
+
+
+# ----------------------------------------------------------------------
+# Phase 9.9: Centralized Settings, Export/Import, Voice Preview & Diagnostics
+# ----------------------------------------------------------------------
+
+
+class DesktopSettingsResetBody(BaseModel):
+    category: Optional[str] = None
+    confirm: bool = False
+
+
+class DesktopSettingsImportBody(BaseModel):
+    settings: Optional[Dict[str, Any]] = None
+    payload: Optional[Dict[str, Any]] = None
+
+
+class VoicePreviewBody(BaseModel):
+    personality_id: str = "jarvis"
+    voice: Optional[str] = None
+    speed: float = Field(default=1.0, ge=0.5, le=2.0)
+    volume: float = Field(default=1.0, ge=0.0, le=1.0)
+    text: Optional[str] = None
+
+
+def _collect_audio_devices_safe() -> Dict[str, List[Dict[str, Any]]]:
+    inputs: List[Dict[str, Any]] = []
+    outputs: List[Dict[str, Any]] = []
+    try:
+        import sounddevice as sd
+
+        devs = sd.query_devices()
+        for idx, d in enumerate(devs):
+            name = str(d.get("name", f"Device {idx}"))
+            if int(d.get("max_input_channels", 0) or 0) > 0:
+                inputs.append({"index": idx, "name": name})
+            if int(d.get("max_output_channels", 0) or 0) > 0:
+                outputs.append({"index": idx, "name": name})
+    except Exception:
+        pass
+    return {"input_devices": inputs, "output_devices": outputs}
+
+
+def _collect_voices_safe(engine: JarvisEngine) -> List[Dict[str, str]]:
+    from jarvis.voice.tts import QWEN3_TTS_SPEAKERS
+
+    voices: List[Dict[str, str]] = [
+        {"id": "bm_george", "label": "George — British Male (Default J.A.R.V.I.S.)", "lang": "en-gb"},
+        {"id": "bm_daniel", "label": "Daniel — British Male", "lang": "en-gb"},
+        {"id": "bm_fable", "label": "Fable — British Male", "lang": "en-gb"},
+        {"id": "bm_lewis", "label": "Lewis — British Male", "lang": "en-gb"},
+        {"id": "bf_emma", "label": "Emma — British Female", "lang": "en-gb"},
+        {"id": "bf_isabella", "label": "Isabella — British Female", "lang": "en-gb"},
+        {"id": "af_heart", "label": "Heart — American Female (Default FRIDAY)", "lang": "en-us"},
+        {"id": "af_bella", "label": "Bella — American Female", "lang": "en-us"},
+        {"id": "af_sarah", "label": "Sarah — American Female", "lang": "en-us"},
+        {"id": "af_nova", "label": "Nova — American Female", "lang": "en-us"},
+        {"id": "am_adam", "label": "Adam — American Male", "lang": "en-us"},
+        {"id": "am_michael", "label": "Michael — American Male", "lang": "en-us"},
+        {"id": "hm_omega", "label": "Omega — Hindi Male (Kokoro)", "lang": "hi"},
+        {"id": "hm_psi", "label": "Psi — Hindi Male (Kokoro)", "lang": "hi"},
+        {"id": "hf_alpha", "label": "Alpha — Hindi Female (Kokoro)", "lang": "hi"},
+        {"id": "hf_beta", "label": "Beta — Hindi Female (Kokoro)", "lang": "hi"},
+    ]
+    voices.extend(QWEN3_TTS_SPEAKERS)
+    return voices
+
+
+def _collect_tts_engines_safe(engine: JarvisEngine) -> Dict[str, Any]:
+    from pathlib import Path
+    from jarvis.voice.tts import (
+        ChatterboxMultilingualProvider,
+        IsolatedTTSWorkerClient,
+        KokoroTTSProvider,
+        MacOSSayTTSProvider,
+        Qwen3TTSProvider,
+    )
+
+    s = engine.settings
+    worker = IsolatedTTSWorkerClient(python_bin=s.tts_worker_python)
+    kokoro = KokoroTTSProvider(s.kokoro_model_path, s.kokoro_voices_path)
+    qwen = Qwen3TTSProvider(worker, model_path=s.qwen3_tts_model_path)
+    cb = ChatterboxMultilingualProvider(worker, model_path=s.chatterbox_model_path, kokoro_provider=kokoro)
+    macos = MacOSSayTTSProvider()
+    return {
+        "qwen3-tts": {
+            "label": "Qwen3-TTS 0.6B CustomVoice",
+            "available": qwen.is_available(),
+            "role": "Primary expressive English engine",
+        },
+        "chatterbox": {
+            "label": "Chatterbox Multilingual v3",
+            "available": cb.is_available(),
+            "role": "Hindi & Hinglish multilingual engine",
+        },
+        "kokoro": {
+            "label": "Kokoro-82M ONNX",
+            "available": kokoro.is_available(),
+            "role": "Fast lightweight fallback",
+        },
+        "macos": {
+            "label": "macOS Native Speech",
+            "available": macos.is_available(),
+            "role": "Final system fallback",
+        },
+    }
+
+
+async def _gather_settings_runtime(engine: JarvisEngine) -> Dict[str, Any]:
+    import platform as _plat
+    from jarvis import __version__
+    from jarvis.platform import get_platform_adapter
+
+    ollama_status = await engine.ollama.check_health()
+    audio_devs = _collect_audio_devices_safe()
+    adapter = get_platform_adapter()
+    detailed_perms = (
+        adapter.check_all_permissions()
+        if hasattr(adapter, "check_all_permissions")
+        else {}
+    )
+    return {
+        "app_name": "JARVIS",
+        "app_version": __version__,
+        "active_phase": "Phase 9.10 — Standalone macOS Application",
+        "platform": {
+            "system": _plat.system(),
+            "release": _plat.release(),
+            "machine": _plat.machine(),
+            "python": _plat.python_version(),
+        },
+        "ollama": {
+            "reachable": ollama_status.reachable,
+            "base_url": ollama_status.base_url,
+            "configured_model": engine.ollama.model,
+            "available_models": ollama_status.available_models,
+        },
+        "voices": _collect_voices_safe(engine),
+        "tts_engines": _collect_tts_engines_safe(engine),
+        "input_devices": audio_devs["input_devices"],
+        "output_devices": audio_devs["output_devices"],
+        "detailed_permissions": detailed_perms,
+        "unsupported_options": [
+            "voice_pitch (Kokoro-82M ONNX fixed pitch per voice profile)",
+            "custom_wake_word_phrase (Sherpa-ONNX keyword model uses Hey Jarvis / Hey Friday)",
+        ],
+        "restart_required_fields": [
+            "general.startup_mode",
+            "general.start_minimized",
+            "mic.input_device",
+            "voice.output_device",
+            "developer.log_level",
+        ],
+    }
+
+
+@router.get("/desktop/settings", tags=["desktop"])
+async def get_all_desktop_settings(
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Return full versioned desktop settings plus live hardware/model runtime info."""
+    _require_desktop_token(request)
+    conv_prefs = await engine.conversations.get_preferences()
+    await engine.desktop_settings.bootstrap_from_runtime(
+        conv_prefs=conv_prefs,
+        default_model=engine.settings.ollama_model,
+        memory_enabled=engine.memory.is_enabled,
+        autonomy_mode=engine.agent.autonomy_mode.value,
+    )
+    runtime = await _gather_settings_runtime(engine)
+    return {
+        "settings": engine.desktop_settings.as_dict(),
+        "runtime": runtime,
+    }
+
+
+@router.patch("/desktop/settings", tags=["desktop"])
+async def patch_all_desktop_settings(
+    request: Request,
+    updates: Dict[str, Any] = Body(...),
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Validate, atomically persist, apply at runtime, and broadcast updated settings."""
+    _require_desktop_token(request)
+    from jarvis.api.desktop_bridge import DesktopEnvelope
+
+    try:
+        cfg = await engine.desktop_settings.patch(updates)
+        await engine.apply_desktop_settings(cfg)
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    bridge = getattr(request.app.state, "desktop_bridge", None)
+    if bridge is not None:
+        await bridge.broadcast(
+            DesktopEnvelope(
+                event_type="settings_updated",
+                payload={"settings": cfg.model_dump()},
+            )
+        )
+        await bridge.broadcast(
+            DesktopEnvelope(
+                event_type="state_update",
+                payload=bridge.snapshot_state(),
+            )
+        )
+    return {"settings": cfg.model_dump(), "saved": True}
+
+
+@router.post("/desktop/settings/reset", tags=["desktop"])
+async def reset_all_desktop_settings(
+    body: DesktopSettingsResetBody,
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Reset one category or all preferences without touching memories or conversations."""
+    _require_desktop_token(request)
+    from jarvis.api.desktop_bridge import DesktopEnvelope
+
+    if not body.category and not body.confirm:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Confirmation required.")
+    try:
+        cfg = await engine.desktop_settings.reset(category=body.category)
+        await engine.apply_desktop_settings(cfg)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    bridge = getattr(request.app.state, "desktop_bridge", None)
+    if bridge is not None:
+        await bridge.broadcast(
+            DesktopEnvelope(
+                event_type="settings_updated",
+                payload={"settings": cfg.model_dump()},
+            )
+        )
+        await bridge.broadcast(
+            DesktopEnvelope(
+                event_type="state_update",
+                payload=bridge.snapshot_state(),
+            )
+        )
+    return {"settings": cfg.model_dump(), "reset": True}
+
+
+@router.get("/desktop/settings/export", tags=["desktop"])
+async def export_desktop_settings(
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Export sanitized JSON settings (excludes tokens, credentials, memories, and chats)."""
+    _require_desktop_token(request)
+    return engine.desktop_settings.export_payload()
+
+
+@router.post("/desktop/settings/import", tags=["desktop"])
+async def import_desktop_settings(
+    request: Request,
+    body: Dict[str, Any] = Body(...),
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Validate and apply an imported settings JSON payload cleanly."""
+    _require_desktop_token(request)
+    from jarvis.api.desktop_bridge import DesktopEnvelope
+
+    try:
+        cfg = await engine.desktop_settings.import_payload(body)
+        await engine.apply_desktop_settings(cfg)
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    bridge = getattr(request.app.state, "desktop_bridge", None)
+    if bridge is not None:
+        await bridge.broadcast(
+            DesktopEnvelope(
+                event_type="settings_updated",
+                payload={"settings": cfg.model_dump()},
+            )
+        )
+        await bridge.broadcast(
+            DesktopEnvelope(
+                event_type="state_update",
+                payload=bridge.snapshot_state(),
+            )
+        )
+    return {"settings": cfg.model_dump(), "imported": True}
+
+
+@router.post("/voice/preview", tags=["voice"])
+async def preview_voice_sample(
+    body: VoicePreviewBody,
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Speak a short voice sample locally without triggering Ollama, tools, or memory writes."""
+    _require_desktop_token(request)
+    from jarvis.voice.audio import InterruptibleAudioPlayer
+    from jarvis.voice.tts import (
+        VoiceSynthesizer,
+        resolve_kokoro_lang,
+        resolve_macos_fallback_voice,
+    )
+
+    pid = body.personality_id.strip().lower()
+    profile = engine.personalities.get(pid) or engine.active_personality
+    voice_id = (body.voice or profile.voice).strip()
+    target_lang = resolve_kokoro_lang(profile.language, voice_id)
+    target_fb = resolve_macos_fallback_voice(voice_id, profile.macos_fallback_voice)
+    sample_text = (
+        body.text.strip()
+        if body.text and body.text.strip()
+        else (
+            (
+                "नमस्ते! मैं फ्राइडे हूँ, आपकी सहायता के लिए तैयार हूँ।"
+                if pid == "friday"
+                else "नमस्ते सर, मैं जार्विस हूँ। सभी सिस्टम सामान्य रूप से काम कर रहे हैं।"
+            )
+            if target_lang == "hi"
+            else (
+                f"Hello, this is {profile.assistant_name}. Systems are nominal."
+                if pid == "friday"
+                else f"Good day, Sir. {profile.assistant_name} online and ready."
+            )
+        )
+    )
+
+    # Stop any ongoing read-aloud or prior preview before playing the new sample
+    bridge = getattr(request.app.state, "desktop_bridge", None)
+    if bridge is not None:
+        try:
+            await bridge.stop_speaking_aloud()
+        except Exception:
+            pass
+    prev_player = getattr(request.app.state, "_voice_preview_player", None)
+    if prev_player is not None:
+        try:
+            prev_player.stop()
+        except Exception:
+            pass
+
+    cfg = engine.desktop_settings.get()
+    tts: Optional[VoiceSynthesizer] = getattr(request.app.state, "_voice_preview_tts", None)
+    if tts is None:
+        s = engine.settings
+        tts = VoiceSynthesizer(
+            kokoro_model_path=s.kokoro_model_path,
+            kokoro_voices_path=s.kokoro_voices_path,
+            voice=voice_id,
+            language=target_lang,
+            speaking_speed=body.speed,
+            voice_override=None,
+            macos_fallback_voice=target_fb,
+            tts_engine=cfg.voice.tts_engine,
+            performance_mode=cfg.voice.performance_mode,
+            expression_intensity=cfg.voice.expression_intensity,
+            natural_expressions=cfg.voice.natural_expressions,
+            auto_language_detection=cfg.voice.auto_language_detection,
+            qwen3_tts_model_path=s.qwen3_tts_model_path,
+            chatterbox_model_path=s.chatterbox_model_path,
+            tts_worker_python=s.tts_worker_python,
+            tts_idle_unload_seconds=s.tts_idle_unload_seconds,
+            tts_refs_dir=s.tts_refs_dir,
+        )
+        tts.personality_id = pid
+        request.app.state._voice_preview_tts = tts
+    else:
+        tts.voice_override = None
+        tts.configure_voice(voice_id, target_lang, body.speed, personality_id=pid)
+        tts.configure_speech_options(
+            tts_engine=cfg.voice.tts_engine,
+            performance_mode=cfg.voice.performance_mode,
+            expression_intensity=cfg.voice.expression_intensity,
+            natural_expressions=cfg.voice.natural_expressions,
+            auto_language_detection=cfg.voice.auto_language_detection,
+        )
+        tts.macos_fallback_voice = target_fb
+    tts.set_output_volume(body.volume)
+
+    synth_res = await asyncio.to_thread(tts.synthesize_with_details, sample_text)
+    samples, sr = synth_res.samples, synth_res.sample_rate
+    played = False
+    if len(samples) > 0:
+        player = InterruptibleAudioPlayer(output_device=cfg.voice.output_device)
+        request.app.state._voice_preview_player = player
+        played = bool(await player.play(samples, sr))
+    return {"played": played, "voice": voice_id, "speed": body.speed, "backend": synth_res.engine}
+
+
+@router.get("/desktop/diagnostics", tags=["desktop"])
+async def get_sanitized_diagnostics(
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Return sanitized diagnostic info without tokens, API keys, or personal data."""
+    _require_desktop_token(request)
+    from jarvis.platform import get_platform_adapter
+
+    runtime = await _gather_settings_runtime(engine)
+    perms = get_platform_adapter().check_vision_permissions()
+    return {
+        "app_name": runtime["app_name"],
+        "app_version": runtime["app_version"],
+        "active_phase": runtime["active_phase"],
+        "platform": runtime["platform"],
+        "ollama": runtime["ollama"],
+        "permissions": perms,
+        "detailed_permissions": runtime.get("detailed_permissions", {}),
+        "memory_enabled": engine.memory.is_enabled,
+        "autonomy_mode": engine.agent.autonomy_mode.value,
+        "active_personality": engine.active_personality.id,
+        "vision_model": engine.settings.vision_model,
+    }
+
+
+@router.post("/desktop/system/wake", tags=["desktop"])
+async def handle_system_wake_recovery(
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Safely re-verify Ollama, audio devices, and active voice stream after macOS wake without duplicating pipelines."""
+    _require_desktop_token(request)
+    from jarvis.api.desktop_bridge import DesktopEnvelope
+
+    ollama_status = await engine.ollama.check_health()
+    bridge = getattr(request.app.state, "desktop_bridge", None)
+    recovered_mic = False
+    if bridge is not None and bridge.voice_active and not bridge._mic_muted:
+        vp = getattr(bridge, "_voice_pipeline", None)
+        if vp is not None and hasattr(vp, "_recover_microphone"):
+            try:
+                await vp._recover_microphone()
+                recovered_mic = True
+            except Exception:
+                pass
+        await bridge.broadcast(
+            DesktopEnvelope(
+                event_type="state_update",
+                payload=bridge.snapshot_state(),
+            )
+        )
+    return {
+        "ok": True,
+        "ollama_reachable": ollama_status.reachable,
+        "recovered_mic": recovered_mic,
+    }
 
 
 # ---- Phase 9.1: Authenticated Desktop WebSocket & Voice Control ----
@@ -717,6 +1324,25 @@ async def get_desktop_state(request: Request) -> dict:
     """Return synchronized assistant, personality, microphone, and Ollama state for desktop UI."""
     bridge = request.app.state.desktop_bridge
     return await bridge.refresh_health()
+
+
+@router.post("/desktop/mic/toggle", tags=["desktop"])
+async def toggle_desktop_mic(request: Request) -> dict:
+    """Toggle microphone mute/voice standby from menu bar, global shortcuts, or floating mode."""
+    _require_desktop_token(request)
+    bridge = request.app.state.desktop_bridge
+    return await bridge.toggle_mic_state()
+
+
+@router.post("/desktop/personality/switch", tags=["desktop"])
+async def switch_desktop_personality(
+    request: Request,
+    personality_id: Optional[str] = None,
+) -> dict:
+    """Switch or cycle personality cleanly from menu bar or shortcuts."""
+    _require_desktop_token(request)
+    bridge = request.app.state.desktop_bridge
+    return await bridge.switch_personality_synced(personality_id)
 
 
 @router.get("/desktop/preferences", tags=["desktop"])
@@ -1064,9 +1690,47 @@ async def resume_agent_task(task_id: str, engine: JarvisEngine = Depends(get_eng
 @router.post("/agent/tasks/{task_id}/cancel", tags=["agent"])
 async def cancel_agent_task(task_id: str, engine: JarvisEngine = Depends(get_engine)) -> dict:
     try:
-        return (await engine.agent.cancel_task(task_id)).model_dump()
+        from jarvis.agent.orchestrator import AgentOrchestrator
+
+        return AgentOrchestrator.sanitize_task_for_api(await engine.agent.cancel_task(task_id))
     except KeyError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.post("/agent/tasks/{task_id}/retry", tags=["agent"])
+async def retry_agent_task(
+    task_id: str,
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    _require_desktop_token(request)
+    try:
+        from jarvis.agent.orchestrator import AgentOrchestrator
+
+        task = await engine.agent.retry_task(task_id, personality_id=engine.active_personality.id)
+        return AgentOrchestrator.sanitize_task_for_api(task)
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+class AgentTaskClearBody(BaseModel):
+    task_ids: List[str] = Field(default_factory=list)
+    confirm: bool = False
+
+
+@router.post("/agent/tasks/clear", tags=["agent"])
+async def clear_agent_tasks(
+    body: AgentTaskClearBody,
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    _require_desktop_token(request)
+    if not body.task_ids and not body.confirm:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Confirmation required.")
+    deleted = await engine.agent.clear_finished_tasks(body.task_ids or None)
+    return {"deleted": deleted}
 
 
 @router.patch("/agent/autonomy", tags=["agent"])
@@ -1506,6 +2170,292 @@ async def delete_visual_memory(
 async def unload_vision_model(engine: JarvisEngine = Depends(get_engine)) -> dict:
     unloaded = await engine.vision.unload_vision_model()
     return {"unloaded": unloaded, "model": engine.settings.vision_model}
+
+
+_TRANSIENT_VISION_FRAMES: "OrderedDict[str, bytes]" = OrderedDict()
+
+
+def _put_transient_frame(png_or_jpg_bytes: bytes) -> str:
+    import uuid as _uuid
+
+    fid = _uuid.uuid4().hex[:12]
+    _TRANSIENT_VISION_FRAMES[fid] = png_or_jpg_bytes
+    while len(_TRANSIENT_VISION_FRAMES) > 6:
+        _TRANSIENT_VISION_FRAMES.popitem(last=False)
+    return fid
+
+
+class VisionScreenCaptureBody(BaseModel):
+    mode: str = "full_display"
+    window_id: Optional[int] = None
+    region: Optional[List[int]] = None
+
+
+class VisionScreenAnalyzeBody(BaseModel):
+    frame_id: Optional[str] = None
+    prompt: str = "Describe what is on this screen."
+    mode: str = "analyze"  # "analyze" | "ocr"
+
+
+class VisionImageAnalyzeBody(BaseModel):
+    image_base64: str = Field(..., min_length=1)
+    filename: str = "image.png"
+    prompt: str = "Describe what is visible in this image."
+    mode: str = "analyze"  # "analyze" | "ocr"
+
+
+@router.get("/vision/windows", tags=["vision"])
+async def list_vision_windows(request: Request) -> dict:
+    """List capturable application windows excluding J.A.R.V.I.S. overlays."""
+    _require_desktop_token(request)
+    from jarvis.platform import get_platform_adapter
+
+    raw = get_platform_adapter().list_windows()
+    filtered = [
+        w
+        for w in raw
+        if str(w.get("app_name", "")).strip().lower() not in ("j.a.r.v.i.s.", "jarvis-desktop", "jarvis")
+        and int(w.get("width", 0)) >= 80
+        and int(w.get("height", 0)) >= 80
+    ]
+    return {"windows": filtered[:30]}
+
+
+@router.websocket("/vision/camera/ws")
+async def stream_camera_websocket(websocket: WebSocket) -> None:
+    """Stream smooth binary JPEG frames over localhost WebSocket while camera is active."""
+    import os
+
+    expected = os.environ.get("JARVIS_DESKTOP_TOKEN", "").strip()
+    supplied = websocket.query_params.get("token") or websocket.headers.get("X-Jarvis-Token") or ""
+    if expected and supplied != expected:
+        await websocket.close(code=4401)
+        return
+
+    engine: JarvisEngine = websocket.app.state.engine
+    await websocket.accept()
+    try:
+        while engine.camera.is_active:
+            jpg = await asyncio.to_thread(engine.camera.read_jpeg_bytes, 640, 72)
+            if jpg:
+                await websocket.send_bytes(jpg)
+            await asyncio.sleep(0.036)
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        try:
+            await websocket.close()
+        except Exception:
+            pass
+
+
+@router.get("/vision/camera/stream", tags=["vision"])
+async def stream_camera_mjpeg(
+    request: Request,
+    token: Optional[str] = None,
+    engine: JarvisEngine = Depends(get_engine),
+) -> StreamingResponse:
+    """Stream live MJPEG frames (~30 FPS) in-memory while camera is explicitly enabled."""
+    import os
+
+    expected = os.environ.get("JARVIS_DESKTOP_TOKEN", "").strip()
+    supplied = request.headers.get("X-Jarvis-Token") or token or ""
+    if expected and supplied != expected:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unauthorized.")
+    if not engine.camera.is_active:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Camera is turned off.")
+
+    async def _frame_generator():
+        while engine.camera.is_active:
+            if await request.is_disconnected():
+                break
+            jpg = await asyncio.to_thread(engine.camera.read_jpeg_bytes)
+            if jpg:
+                yield (
+                    b"--frame\r\n"
+                    b"Content-Type: image/jpeg\r\n"
+                    b"Content-Length: " + str(len(jpg)).encode("ascii") + b"\r\n\r\n"
+                    + jpg + b"\r\n"
+                )
+            await asyncio.sleep(0.032)
+
+    return StreamingResponse(
+        _frame_generator(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
+
+
+@router.get("/vision/camera/frame", tags=["vision"])
+async def get_camera_preview_frame(
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Capture a single resized JPEG preview frame when camera is explicitly enabled."""
+    _require_desktop_token(request)
+    if not engine.camera.is_active:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Camera is turned off.")
+    from pathlib import Path as _Path
+    import io
+    from PIL import Image
+
+    frame_path = await engine.camera.capture_frame()
+    try:
+        with Image.open(frame_path) as im:
+            rgb = im.convert("RGB")
+            rgb.thumbnail((720, 540), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=78)
+            raw_bytes = buf.getvalue()
+        fid = _put_transient_frame(raw_bytes)
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        return {
+            "frame_id": fid,
+            "preview_data_url": f"data:image/jpeg;base64,{b64}",
+            "width": rgb.size[0],
+            "height": rgb.size[1],
+        }
+    finally:
+        try:
+            _Path(frame_path).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+@router.post("/vision/screen/capture", tags=["vision"])
+async def capture_screen_preview(
+    body: VisionScreenCaptureBody,
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Capture screen/window/region once for dashboard preview without permanently saving."""
+    _require_desktop_token(request)
+    from pathlib import Path as _Path
+    from jarvis.vision.models import CaptureMode
+
+    try:
+        cm = CaptureMode(body.mode.lower())
+    except ValueError:
+        cm = CaptureMode.FULL_DISPLAY
+
+    region_tuple = (
+        (int(body.region[0]), int(body.region[1]), int(body.region[2]), int(body.region[3]))
+        if body.region and len(body.region) == 4
+        else None
+    )
+    cap_res = await engine.vision.screen.capture(
+        mode=cm,
+        window_id=body.window_id,
+        region=region_tuple,
+    )
+    if not cap_res.success or not cap_res.image_path:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=cap_res.error or "Screen capture failed.",
+        )
+    p = _Path(cap_res.image_path)
+    try:
+        raw_bytes = p.read_bytes()
+        fid = _put_transient_frame(raw_bytes)
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        return {
+            "frame_id": fid,
+            "preview_data_url": f"data:image/png;base64,{b64}",
+            "width": cap_res.width,
+            "height": cap_res.height,
+            "app_name": cap_res.app_name,
+            "window_title": cap_res.window_title,
+            "capture_mode": cap_res.mode.value,
+        }
+    finally:
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+@router.post("/vision/screen/analyze", tags=["vision"])
+async def analyze_captured_screen(
+    body: VisionScreenAnalyzeBody,
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Analyze or run OCR on an in-memory captured screen frame."""
+    _require_desktop_token(request)
+    from pathlib import Path as _Path
+    import tempfile
+    from jarvis.vision.models import VisualSource
+
+    if not body.frame_id or body.frame_id not in _TRANSIENT_VISION_FRAMES:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Captured screenshot frame expired or not found. Capture again first.",
+        )
+    raw_bytes = _TRANSIENT_VISION_FRAMES[body.frame_id]
+    suffix = ".jpg" if raw_bytes[:3] == b"\xff\xd8\xff" else ".png"
+    fd, tmp_path = tempfile.mkstemp(suffix=suffix, dir=str(engine.vision.screen.scratch_dir))
+    os.close(fd)
+    p = _Path(tmp_path)
+    try:
+        p.write_bytes(raw_bytes)
+        prompt = "Extract and transcribe all readable text from this image cleanly." if body.mode == "ocr" else body.prompt
+        obs = await engine.vision.analyze_image(
+            p,
+            prompt=prompt,
+            source=VisualSource.SCREEN,
+            force_vlm=(body.mode != "ocr"),
+        )
+        return obs.model_dump()
+    finally:
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+@router.post("/vision/image/analyze", tags=["vision"])
+async def analyze_uploaded_image(
+    body: VisionImageAnalyzeBody,
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Analyze or OCR an uploaded/pasted/dropped image locally without permanent storage."""
+    _require_desktop_token(request)
+    from pathlib import Path as _Path
+    import tempfile
+    from jarvis.vision.models import VisualSource
+
+    b64_data = body.image_base64
+    if "," in b64_data and b64_data.startswith("data:"):
+        b64_data = b64_data.split(",", 1)[1]
+    try:
+        raw_bytes = base64.b64decode(b64_data)
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid base64 image.") from exc
+
+    ext = _Path(body.filename).suffix.lower()
+    if ext not in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"):
+        ext = ".png"
+    fd, tmp_path = tempfile.mkstemp(suffix=ext, dir=str(engine.vision.screen.scratch_dir))
+    os.close(fd)
+    p = _Path(tmp_path)
+    try:
+        p.write_bytes(raw_bytes)
+        prompt = "Extract and transcribe all readable text from this image cleanly." if body.mode == "ocr" else body.prompt
+        obs = await engine.vision.analyze_image(
+            p,
+            prompt=prompt,
+            source=VisualSource.IMAGE_FILE,
+            force_vlm=(body.mode != "ocr"),
+        )
+        return obs.model_dump()
+    finally:
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 @router.get("/vision/events", tags=["vision"])

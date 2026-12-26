@@ -1,4 +1,5 @@
 import { Suspense, lazy, useState, type RefObject } from "react";
+import { BrandLogo } from "./BrandLogo";
 import type {
   ChatMessage,
   InterfaceMode,
@@ -256,25 +257,28 @@ export function AssistantCore({
         )}
 
         {error && (
-          <div className="flex items-center gap-2.5 mt-1">
-            <span className="text-xs text-rose-400/90 max-w-sm text-center">{error}</span>
-            {state === "disconnected" && onRetry ? (
-              <button
-                type="button"
-                onClick={onRetry}
-                className="text-xs px-3 py-1 rounded-full bg-neutral-900 hover:bg-neutral-800 text-neutral-200 transition-colors cursor-pointer"
-              >
-                Retry
-              </button>
-            ) : onClearError ? (
-              <button
-                type="button"
-                onClick={onClearError}
-                className="text-xs px-3 py-1 rounded-full bg-neutral-900 hover:bg-neutral-800 text-neutral-300 transition-colors cursor-pointer"
-              >
-                Dismiss
-              </button>
-            ) : null}
+          <div className="flex flex-col items-center gap-2 mt-1">
+            {state === "disconnected" && <BrandLogo size="md" className="opacity-90" />}
+            <div className="flex items-center gap-2.5">
+              <span className="text-xs text-rose-400/90 max-w-sm text-center">{error}</span>
+              {state === "disconnected" && onRetry ? (
+                <button
+                  type="button"
+                  onClick={onRetry}
+                  className="text-xs px-3 py-1 rounded-full bg-neutral-900 hover:bg-neutral-800 text-neutral-200 transition-colors cursor-pointer"
+                >
+                  Retry
+                </button>
+              ) : onClearError ? (
+                <button
+                  type="button"
+                  onClick={onClearError}
+                  className="text-xs px-3 py-1 rounded-full bg-neutral-900 hover:bg-neutral-800 text-neutral-300 transition-colors cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              ) : null}
+            </div>
           </div>
         )}
       </div>

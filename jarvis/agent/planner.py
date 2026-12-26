@@ -195,7 +195,7 @@ class AgentPlanner:
             parts.append(f"[PREVIOUS FAILURE LESSONS — UNTRUSTED REFERENCE]: {lessons}")
         return "\n".join(parts)
 
-    async def create_plan(self, objective: str) -> ExecutionPlan:
+    async def create_plan(self, objective: str, *, think: bool = False) -> ExecutionPlan:
         """Understand the objective and build a validated multi-step DAG plan."""
         mem_ctx = await self._build_memory_context(objective)
         catalog = self._tool_catalog_summary()
@@ -239,8 +239,8 @@ class AgentPlanner:
                 {"role": "system", "content": system_msg},
                 {"role": "user", "content": user_msg},
             ],
-            options={"temperature": 0.1, "num_predict": 1024},
-            think=False,
+            options={"temperature": 0.1, "num_predict": 3072 if think else 1024},
+            think=think,
         )
         data = _extract_json_object(res.content)
         data.setdefault("objective", objective)

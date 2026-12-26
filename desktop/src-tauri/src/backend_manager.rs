@@ -1,5 +1,5 @@
 use serde::Serialize;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -19,6 +19,7 @@ pub struct BackendConnectionInfo {
     pub python_path: String,
     pub pid: Option<u32>,
     pub error: Option<String>,
+    pub standalone: bool,
 }
 
 struct ManagedProcess {
@@ -27,11 +28,30 @@ struct ManagedProcess {
     pid_file: Option<PathBuf>,
 }
 
+fn terminate_child_gracefully(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        for _ in 0..22 {
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 impl Drop for ManagedProcess {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child_gracefully(&mut child);
         }
         if let Some(pid_path) = self.pid_file.take() {
             let _ = fs::remove_file(pid_path);
@@ -42,6 +62,18 @@ impl Drop for ManagedProcess {
 #[derive(Clone)]
 pub struct BackendManager {
     inner: Arc<Mutex<ManagedProcess>>,
+}
+
+struct ResolvedBackendTarget {
+    python_bin: PathBuf,
+    work_dir: PathBuf,
+    resources_dir: Option<PathBuf>,
+    python_home: Option<PathBuf>,
+    python_path_env: Option<String>,
+    pid_file: PathBuf,
+    stderr_log: PathBuf,
+    app_bundle: Option<PathBuf>,
+    standalone: bool,
 }
 
 fn generate_session_token() -> String {
@@ -56,6 +88,75 @@ fn generate_session_token() -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     format!("jarvis-{:x}-{}", nanos, std::process::id())
+}
+
+fn user_app_support_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        #[cfg(target_os = "macos")]
+        return PathBuf::from(&home)
+            .join("Library")
+            .join("Application Support")
+            .join("JARVIS");
+        #[cfg(not(target_os = "macos"))]
+        return PathBuf::from(&home).join(".local").join("share").join("jarvis");
+    }
+    std::env::temp_dir().join("jarvis-data")
+}
+
+fn user_logs_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        #[cfg(target_os = "macos")]
+        return PathBuf::from(&home).join("Library").join("Logs").join("JARVIS");
+        #[cfg(not(target_os = "macos"))]
+        return PathBuf::from(&home)
+            .join(".local")
+            .join("share")
+            .join("jarvis")
+            .join("logs");
+    }
+    std::env::temp_dir().join("jarvis-logs")
+}
+
+fn current_app_bundle_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let mut cur = exe.parent();
+    while let Some(p) = cur {
+        if p.extension().and_then(|s| s.to_str()) == Some("app") {
+            return Some(p.to_path_buf());
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+fn find_bundled_runtime() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("JARVIS_RESOURCES_DIR") {
+        let p = PathBuf::from(explicit);
+        if p.join("jarvis").join("main.py").is_file() {
+            return Some(p);
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    // Inside macOS .app: Contents/MacOS/jarvis-desktop -> Contents/Resources/runtime
+    let resources_runtime = exe.parent()?.parent()?.join("Resources").join("runtime");
+    if resources_runtime.join("jarvis").join("main.py").is_file() {
+        return Some(resources_runtime);
+    }
+    None
+}
+
+pub fn resolve_data_dir() -> PathBuf {
+    if find_bundled_runtime().is_some()
+        || std::env::var("JARVIS_USE_OS_DIRS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    {
+        return user_app_support_dir().join("data");
+    }
+    if let Some(root) = find_repo_root() {
+        return root.join("data");
+    }
+    user_app_support_dir().join("data")
 }
 
 fn find_repo_root() -> Option<PathBuf> {
@@ -77,7 +178,7 @@ fn find_repo_root() -> Option<PathBuf> {
     for base in candidates {
         let mut cur: Option<&Path> = Some(base.as_path());
         while let Some(dir) = cur {
-            if dir.join("jarvis").is_dir() && dir.join("run_cli.py").is_file() {
+            if dir.join("jarvis").is_dir() && dir.join("jarvis").join("main.py").is_file() {
                 return Some(dir.to_path_buf());
             }
             cur = dir.parent();
@@ -86,21 +187,97 @@ fn find_repo_root() -> Option<PathBuf> {
     None
 }
 
-fn locate_python(repo_root: &Path) -> String {
+fn locate_dev_python(repo_root: &Path) -> PathBuf {
     if let Ok(explicit) = std::env::var("JARVIS_PYTHON_BIN") {
         if !explicit.trim().is_empty() && Path::new(&explicit).is_file() {
-            return explicit;
+            return PathBuf::from(explicit);
         }
     }
     let venv_unix = repo_root.join(".venv").join("bin").join("python");
     if venv_unix.is_file() {
-        return venv_unix.to_string_lossy().to_string();
+        return venv_unix;
     }
-    let venv_win = repo_root.join(".venv").join("Scripts").join("python.exe");
-    if venv_win.is_file() {
-        return venv_win.to_string_lossy().to_string();
+    PathBuf::from("python3")
+}
+
+fn resolve_backend_target() -> Option<ResolvedBackendTarget> {
+    let app_bundle = current_app_bundle_path();
+    let use_bundled = find_bundled_runtime();
+    if let Some(runtime_dir) = use_bundled {
+        let py_base = runtime_dir.join("python");
+        let py_bin = if py_base.join("bin").join("python3.12").is_file() {
+            py_base.join("bin").join("python3.12")
+        } else if py_base.join("bin").join("python3").is_file() {
+            py_base.join("bin").join("python3")
+        } else {
+            PathBuf::from("python3")
+        };
+        let sp = runtime_dir.join("site-packages");
+        let py_path = if sp.is_dir() {
+            format!("{}:{}", runtime_dir.display(), sp.display())
+        } else {
+            runtime_dir.display().to_string()
+        };
+        let data_root = user_app_support_dir();
+        let logs_dir = user_logs_dir();
+        return Some(ResolvedBackendTarget {
+            python_bin: py_bin,
+            work_dir: data_root.clone(),
+            resources_dir: Some(runtime_dir),
+            python_home: if py_base.is_dir() { Some(py_base) } else { None },
+            python_path_env: Some(py_path),
+            pid_file: data_root.join("run").join("desktop_backend.pid"),
+            stderr_log: logs_dir.join("desktop_backend_stderr.log"),
+            app_bundle,
+            standalone: true,
+        });
     }
-    "python3".to_string()
+
+    let repo_root = find_repo_root()?;
+    let python_bin = locate_dev_python(&repo_root);
+    let logs_dir = repo_root.join("logs");
+    Some(ResolvedBackendTarget {
+        python_bin,
+        work_dir: repo_root.clone(),
+        resources_dir: None,
+        python_home: None,
+        python_path_env: None,
+        pid_file: repo_root.join("data").join("desktop_backend.pid"),
+        stderr_log: logs_dir.join("desktop_backend_stderr.log"),
+        app_bundle,
+        standalone: false,
+    })
+}
+
+fn ensure_ollama_running() {
+    let addr: std::net::SocketAddr = match "127.0.0.1:11434".parse() {
+        Ok(a) => a,
+        Err(_) => return,
+    };
+    if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+        return;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let ollama_app = std::path::Path::new("/Applications/Ollama.app");
+        if ollama_app.exists() {
+            let _ = Command::new("open")
+                .args(["-g", "-a", "/Applications/Ollama.app"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            return;
+        }
+    }
+
+    let _ = Command::new("ollama")
+        .arg("serve")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
 }
 
 fn pick_available_port(preferred: u16) -> u16 {
@@ -114,22 +291,51 @@ fn pick_available_port(preferred: u16) -> u16 {
         .unwrap_or(preferred)
 }
 
-fn pid_is_alive(pid: u32) -> bool {
+fn is_jarvis_backend_pid(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        let out = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "command="])
+            .output();
+        if let Ok(o) = out {
+            if o.status.success() {
+                let cmdline = String::from_utf8_lossy(&o.stdout);
+                return cmdline.contains("jarvis.main:app");
+            }
+        }
+        false
     }
     #[cfg(not(unix))]
     {
         let _ = pid;
         false
     }
+}
+
+fn prepare_bounded_stderr_stdio(log_path: &Path) -> Stdio {
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = fs::metadata(log_path) {
+        if meta.len() > 2 * 1024 * 1024 {
+            let rotated = log_path.with_extension("log.1");
+            let _ = fs::rename(log_path, rotated);
+        }
+    }
+    match OpenOptions::new().create(true).append(true).open(log_path) {
+        Ok(f) => Stdio::from(f),
+        Err(_) => Stdio::null(),
+    }
+}
+
+fn tail_log_snippet(log_path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(log_path).ok()?;
+    let lines: Vec<&str> = raw.lines().rev().take(6).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let ordered: Vec<&str> = lines.into_iter().rev().collect();
+    Some(ordered.join(" | "))
 }
 
 impl BackendManager {
@@ -149,6 +355,7 @@ impl BackendManager {
                     python_path: String::new(),
                     pid: None,
                     error: None,
+                    standalone: false,
                 },
             })),
         }
@@ -161,14 +368,18 @@ impl BackendManager {
 
     pub async fn ensure_started(&self, app: AppHandle) -> BackendConnectionInfo {
         let mut guard = self.inner.lock().await;
-        if guard.child.is_some() && guard.info.status == "ready" {
-            return guard.info.clone();
+        if let Some(child) = guard.child.as_mut() {
+            if let Ok(None) = child.try_wait() {
+                if guard.info.status == "ready" {
+                    return guard.info.clone();
+                }
+            }
         }
 
-        let Some(repo_root) = find_repo_root() else {
+        let Some(target) = resolve_backend_target() else {
             guard.info.status = "error".to_string();
             guard.info.error = Some(
-                "Could not locate JARVIS Python repository directory. Set JARVIS_REPO_ROOT if running standalone."
+                "Could not locate JARVIS Python backend runtime inside application Resources or workspace."
                     .to_string(),
             );
             let snapshot = guard.info.clone();
@@ -176,36 +387,40 @@ impl BackendManager {
             return snapshot;
         };
 
-        // Check PID lockfile to prevent duplicate managed backends from prior stale launches
-        let pid_file = repo_root.join("data").join("desktop_backend.pid");
-        if let Some(parent) = pid_file.parent() {
+        let _ = fs::create_dir_all(&target.work_dir);
+        if let Some(parent) = target.pid_file.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        if let Ok(raw_pid) = fs::read_to_string(&pid_file) {
+
+        // Prevent duplicate owned backend processes from prior crash without touching unrelated Python processes
+        if let Ok(raw_pid) = fs::read_to_string(&target.pid_file) {
             if let Ok(old_pid) = raw_pid.trim().parse::<u32>() {
-                if pid_is_alive(old_pid) {
+                if old_pid != std::process::id() && is_jarvis_backend_pid(old_pid) {
                     #[cfg(unix)]
                     let _ = Command::new("kill")
                         .args(["-TERM", &old_pid.to_string()])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
                         .status();
-                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    std::thread::sleep(std::time::Duration::from_millis(300));
                 }
             }
         }
 
-        let python_bin = locate_python(&repo_root);
         let port = pick_available_port(guard.info.port);
+        ensure_ollama_running();
         let token = guard.info.token.clone();
         guard.info.port = port;
         guard.info.url = format!("http://127.0.0.1:{}", port);
         guard.info.ws_url = format!("ws://127.0.0.1:{}/ws/desktop", port);
-        guard.info.python_path = python_bin.clone();
+        guard.info.python_path = target.python_bin.to_string_lossy().to_string();
+        guard.info.standalone = target.standalone;
         guard.info.status = "connecting".to_string();
         guard.info.error = None;
-        guard.pid_file = Some(pid_file.clone());
+        guard.pid_file = Some(target.pid_file.clone());
 
-        let mut cmd = Command::new(&python_bin);
-        cmd.current_dir(&repo_root)
+        let mut cmd = Command::new(&target.python_bin);
+        cmd.current_dir(&target.work_dir)
             .args([
                 "-m",
                 "uvicorn",
@@ -220,18 +435,40 @@ impl BackendManager {
             .env("PYTHONUNBUFFERED", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+            .stderr(prepare_bounded_stderr_stdio(&target.stderr_log));
+
+        if let Some(bundle_path) = &target.app_bundle {
+            cmd.env("JARVIS_APP_BUNDLE_PATH", bundle_path);
+        }
+        if target.standalone {
+            cmd.env("JARVIS_USE_OS_DIRS", "1");
+            cmd.env("PYTHONDONTWRITEBYTECODE", "1");
+            if let Some(res_dir) = &target.resources_dir {
+                cmd.env("JARVIS_RESOURCES_DIR", res_dir);
+            }
+            if let Some(py_home) = &target.python_home {
+                cmd.env("PYTHONHOME", py_home);
+            }
+            if let Some(py_path) = &target.python_path_env {
+                cmd.env("PYTHONPATH", py_path);
+                cmd.env("PYTHONNOUSERSITE", "1");
+            }
+        }
 
         match cmd.spawn() {
             Ok(child) => {
                 let child_pid = child.id();
-                let _ = fs::write(&pid_file, child_pid.to_string());
+                let _ = fs::write(&target.pid_file, child_pid.to_string());
                 guard.info.pid = Some(child_pid);
                 guard.child = Some(child);
             }
             Err(exc) => {
                 guard.info.status = "error".to_string();
-                guard.info.error = Some(format!("Failed to start Python backend ({}): {}", python_bin, exc));
+                guard.info.error = Some(format!(
+                    "Failed to start Python backend ({}): {}",
+                    target.python_bin.display(),
+                    exc
+                ));
                 let snapshot = guard.info.clone();
                 let _ = app.emit("backend-status", &snapshot);
                 return snapshot;
@@ -239,9 +476,9 @@ impl BackendManager {
         }
 
         let health_url = format!("{}/health", guard.info.url);
+        let stderr_path_copy = target.stderr_log.clone();
         drop(guard);
 
-        // Non-blocking readiness check with bounded retries
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(2))
             .build()
@@ -249,7 +486,20 @@ impl BackendManager {
 
         let mut ready = false;
         let mut last_err: Option<String> = None;
-        for _ in 0..30 {
+        for _ in 0..40 {
+            {
+                let mut g = self.inner.lock().await;
+                if let Some(ch) = g.child.as_mut() {
+                    if let Ok(Some(exit_status)) = ch.try_wait() {
+                        last_err = Some(format!(
+                            "Backend exited early ({}). {}",
+                            exit_status,
+                            tail_log_snippet(&stderr_path_copy).unwrap_or_default()
+                        ));
+                        break;
+                    }
+                }
+            }
             if let Ok(resp) = client.get(&health_url).send().await {
                 if resp.status().is_success() {
                     ready = true;
@@ -257,7 +507,7 @@ impl BackendManager {
                 }
                 last_err = Some(format!("Health endpoint returned {}", resp.status()));
             }
-            sleep(Duration::from_millis(500)).await;
+            sleep(Duration::from_millis(400)).await;
         }
 
         let mut guard = self.inner.lock().await;
@@ -278,8 +528,7 @@ impl BackendManager {
     pub async fn stop(&self) {
         let mut guard = self.inner.lock().await;
         if let Some(mut child) = guard.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child_gracefully(&mut child);
         }
         if let Some(pid_path) = guard.pid_file.take() {
             let _ = fs::remove_file(pid_path);
@@ -291,8 +540,7 @@ impl BackendManager {
     pub fn stop_blocking(&self) {
         if let Ok(mut guard) = self.inner.try_lock() {
             if let Some(mut child) = guard.child.take() {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_child_gracefully(&mut child);
             }
             if let Some(pid_path) = guard.pid_file.take() {
                 let _ = fs::remove_file(pid_path);

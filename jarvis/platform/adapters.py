@@ -68,31 +68,14 @@ class MacOSPlatformAdapter:
         except Exception:
             pass
         try:
-            import threading
             import AVFoundation
 
-            # AVAuthorizationStatus: 0 = NotDetermined, 1 = Restricted, 2 = Denied, 3 = Authorized
             status = int(
                 AVFoundation.AVCaptureDevice.authorizationStatusForMediaType_(
                     AVFoundation.AVMediaTypeVideo
                 )
             )
-            if status == 0:
-                done = threading.Event()
-                granted_box = [False]
-
-                def _handler(granted: bool) -> None:
-                    granted_box[0] = bool(granted)
-                    done.set()
-
-                AVFoundation.AVCaptureDevice.requestAccessForMediaType_completionHandler_(
-                    AVFoundation.AVMediaTypeVideo,
-                    _handler,
-                )
-                done.wait(timeout=15.0)
-                perms["camera"] = bool(granted_box[0])
-            else:
-                perms["camera"] = status == 3
+            perms["camera"] = status == 3
         except Exception:
             pass
         try:
@@ -103,6 +86,110 @@ class MacOSPlatformAdapter:
         except Exception:
             pass
         return perms
+
+    def check_all_permissions(self) -> Dict[str, Dict[str, Any]]:
+        """Inspect relevant macOS privacy permissions accurately without triggering unwanted prompts."""
+        def _av_status(media_type_name: str) -> str:
+            try:
+                import AVFoundation
+
+                media_type = getattr(AVFoundation, media_type_name)
+                code = int(AVFoundation.AVCaptureDevice.authorizationStatusForMediaType_(media_type))
+                return {0: "not_requested", 1: "restricted", 2: "denied", 3: "granted"}.get(code, "unknown")
+            except Exception:
+                return "unknown"
+
+        mic_st = _av_status("AVMediaTypeAudio")
+        cam_st = _av_status("AVMediaTypeVideo")
+
+        screen_st = "unknown"
+        try:
+            import Quartz
+
+            if hasattr(Quartz, "CGPreflightScreenCaptureAccess"):
+                screen_st = "granted" if Quartz.CGPreflightScreenCaptureAccess() else "not_requested"
+        except Exception:
+            pass
+
+        ax_st = "unknown"
+        try:
+            import Quartz
+
+            if hasattr(Quartz, "AXIsProcessTrusted"):
+                ax_st = "granted" if Quartz.AXIsProcessTrusted() else "not_requested"
+        except Exception:
+            pass
+
+        bt_st = "unknown"
+        try:
+            import CoreBluetooth  # type: ignore
+
+            auth_fn = getattr(CoreBluetooth.CBManager, "authorization", None)
+            if auth_fn is not None:
+                code = int(auth_fn())
+                bt_st = {0: "not_requested", 1: "restricted", 2: "denied", 3: "granted"}.get(code, "unknown")
+        except Exception:
+            bt_st = "unknown"
+
+        files_st = "granted"
+        try:
+            from jarvis.platform.paths import resolve_app_paths
+
+            d = resolve_app_paths().data_dir
+            d.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            files_st = "denied"
+
+        return {
+            "microphone": {
+                "label": "Microphone",
+                "status": mic_st,
+                "granted": mic_st == "granted",
+                "reason": "Required for wake-word detection, voice commands, and speaker verification.",
+            },
+            "camera": {
+                "label": "Camera",
+                "status": cam_st,
+                "granted": cam_st == "granted",
+                "reason": "Required only when you request camera snapshots or visual analysis.",
+            },
+            "screen_recording": {
+                "label": "Screen Recording",
+                "status": screen_st,
+                "granted": screen_st == "granted",
+                "reason": "Required when asking JARVIS to read or analyze your screen.",
+            },
+            "accessibility": {
+                "label": "Accessibility",
+                "status": ax_st,
+                "granted": ax_st == "granted",
+                "reason": "Used for authorized Shift-interrupt key monitoring and UI automation.",
+            },
+            "automation": {
+                "label": "Automation (Apple Events)",
+                "status": "unknown",
+                "granted": False,
+                "reason": "Requested on demand by macOS when automating apps like Spotify or System Settings.",
+            },
+            "notifications": {
+                "label": "Notifications",
+                "status": "unknown",
+                "granted": True,
+                "reason": "Delivers completed timer alerts and critical task/connection notices.",
+            },
+            "bluetooth": {
+                "label": "Bluetooth",
+                "status": bt_st,
+                "granted": bt_st == "granted",
+                "reason": "Optional — used only when inspecting or toggling Bluetooth power.",
+            },
+            "files": {
+                "label": "Files & Folders",
+                "status": files_st,
+                "granted": files_st == "granted",
+                "reason": "Stores local memories, chats, preferences, and user-approved file attachments.",
+            },
+        }
 
     def get_displays(self) -> List[Dict[str, Any]]:
         displays: List[Dict[str, Any]] = []
@@ -244,6 +331,9 @@ class FuturePlatformAdapter:
 
     def check_vision_permissions(self) -> Dict[str, bool]:
         return {"screen_recording": False, "camera": False, "accessibility": False}
+
+    def check_all_permissions(self) -> Dict[str, Dict[str, Any]]:
+        return {}
 
     def get_displays(self) -> List[Dict[str, Any]]:
         return []

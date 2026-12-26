@@ -1,8 +1,10 @@
+import { useFloatingStore } from "../floating/floatingStore";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { MeterCallback } from "../graphics/sky/AssistantSky";
 import { useAssistantStore } from "../stores/assistantStore";
 import type {
+  AgentTaskItem,
   AttachmentMeta,
   AudioMetrics,
   BackendConnectionInfo,
@@ -10,7 +12,19 @@ import type {
   ConversationSummary,
   DesktopEnvelope,
   DesktopPreferences,
+  FullAppSettings,
+  MemoryExportPayload,
+  MemoryItem,
+  MemoryStats,
+  MemoryUiCategory,
   PendingApproval,
+  SettingsRuntimeInfo,
+  VisionAnalysisResult,
+  VisionCameraFrameResult,
+  VisionCameraInfo,
+  VisionScreenCaptureResult,
+  VisionStatus,
+  VisionWindowInfo,
 } from "../types/assistant";
 
 function isTauriRuntime(): boolean {
@@ -41,6 +55,9 @@ class DesktopBackendClient {
   private cancelledRequestIds = new Set<string>();
   private lastAudioSeq = 0;
   private conversationsBootstrapped = false;
+  private floatingView = false;
+  private draftSyncTimer: number | null = null;
+  private pendingOpenFetchId: string | null = null;
 
   readonly subscribeAudioLevels = (callback: MeterCallback): (() => void) => {
     this.audioListeners.add(callback);
@@ -117,7 +134,10 @@ class DesktopBackendClient {
     return (await resp.json()) as T;
   }
 
-  async init(): Promise<void> {
+  async init(opts?: { floatingView?: boolean }): Promise<void> {
+    if (opts?.floatingView !== undefined) {
+      this.floatingView = Boolean(opts.floatingView);
+    }
     if (this.initialized) return;
     this.initialized = true;
     this.intentionalClose = false;
@@ -175,12 +195,24 @@ class DesktopBackendClient {
       const store = useAssistantStore.getState();
       store.setPreferences(prefs);
       store.setConversations(listRes.conversations);
-      if (
-        prefs.restore_last_conversation &&
-        prefs.last_conversation_id &&
-        listRes.conversations.some((c) => c.id === prefs.last_conversation_id && !c.archived)
-      ) {
-        await this.openConversation(prefs.last_conversation_id, { switchToChatMode: true });
+      const currentCid = store.activeConversationId;
+      const targetCid =
+        currentCid &&
+        currentCid !== "desktop" &&
+        listRes.conversations.some((c) => c.id === currentCid)
+          ? currentCid
+          : prefs.restore_last_conversation &&
+            prefs.last_conversation_id &&
+            listRes.conversations.some((c) => c.id === prefs.last_conversation_id && !c.archived)
+          ? prefs.last_conversation_id
+          : null;
+      if (targetCid) {
+        const defaultMode =
+          useAssistantStore.getState().appSettings?.chat.default_mode ?? "immersive";
+        await this.openConversation(targetCid, {
+          switchToChatMode: !this.floatingView && defaultMode === "chat",
+          activate: !this.floatingView,
+        });
       }
     } catch {
       // Non-fatal if REST endpoint isn't available in older harness
@@ -205,7 +237,9 @@ class DesktopBackendClient {
       store.setError(null);
       store.setOperationalState("ready");
       this.sendEnvelope("health_check", {});
-      void this.bootstrapConversations();
+      void this.loadFullSettings().finally(() => {
+        void this.bootstrapConversations();
+      });
     };
 
     socket.onmessage = (msg) => {
@@ -240,13 +274,69 @@ class DesktopBackendClient {
   }
 
   private scheduleReconnect(): void {
-    if (this.reconnectTimer !== null || this.retries >= this.maxRetries) return;
+    if (this.reconnectTimer !== null || this.retries >= this.maxRetries) {
+      if (this.retries >= this.maxRetries) {
+        this.maybeNotify(
+          "backend_disconnected",
+          "JARVIS Backend Disconnected",
+          "Unable to reconnect automatically. Click Retry or Restart Backend in Developer settings."
+        );
+      }
+      return;
+    }
     this.retries += 1;
-    const delayMs = Math.min(5000, 500 * this.retries);
+    const delayMs = Math.min(8000, Math.round(500 * Math.pow(2, this.retries - 1)));
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
       this.connectWebSocket();
     }, delayMs);
+  }
+
+  private maybeNotify(
+    category:
+      | "task_completed"
+      | "task_failed"
+      | "permission_required"
+      | "backend_disconnected"
+      | "timer_completed",
+    title: string,
+    body: string
+  ): void {
+    if (this.floatingView || typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
+      return;
+    }
+    const store = useAssistantStore.getState();
+    const notifCfg = store.appSettings?.notifications;
+    if (notifCfg && (!notifCfg.enabled || !notifCfg[category])) {
+      return;
+    }
+    // Suppress duplicate desktop notifications when the main window is focused and visible
+    const isWindowVisibleAndFocused =
+      typeof document !== "undefined" && document.visibilityState === "visible" && document.hasFocus();
+    if (isWindowVisibleAndFocused && category !== "timer_completed" && category !== "backend_disconnected") {
+      return;
+    }
+    void invoke("send_native_notification", { title, body }).catch(() => {});
+  }
+
+  async triggerSystemWakeRecovery(): Promise<void> {
+    const store = useAssistantStore.getState();
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      this.retries = 0;
+      await this.retryConnection();
+    }
+    try {
+      const res = await this.fetchJson<{
+        ok: boolean;
+        ollama_reachable: boolean;
+        recovered_mic: boolean;
+      }>("/desktop/system/wake", { method: "POST" });
+      if (!res.ollama_reachable && store.ollama.reachable) {
+        this.sendEnvelope("health_check", {});
+      }
+    } catch {
+      // Non-fatal if still reconnecting
+    }
   }
 
   private handleEnvelope(env: DesktopEnvelope): void {
@@ -317,6 +407,45 @@ class DesktopBackendClient {
         store.upsertConversationSummary(env.payload as unknown as ConversationSummary);
         break;
       }
+      case "conversation_selected": {
+        const nextCid = typeof env.payload.conversation_id === "string" ? env.payload.conversation_id : "";
+        const isTemp = Boolean(env.payload.temporary);
+        if (nextCid && nextCid !== store.activeConversationId) {
+          if (isTemp) {
+            store.setActiveConversation(nextCid, true);
+          } else if (this.pendingOpenFetchId !== nextCid) {
+            this.pendingOpenFetchId = nextCid;
+            void this.openConversation(nextCid, {
+              switchToChatMode: false,
+              activate: false,
+            }).finally(() => {
+              if (this.pendingOpenFetchId === nextCid) this.pendingOpenFetchId = null;
+            });
+          }
+        }
+        break;
+      }
+      case "conversation_message_added": {
+        const msgId = typeof env.payload.message_id === "string" ? env.payload.message_id : "";
+        const content = String(env.payload.content || "");
+        const atts = Array.isArray(env.payload.attachments)
+          ? (env.payload.attachments as AttachmentMeta[])
+          : undefined;
+        if (msgId) {
+          store.addUserMessage(msgId, content, convId, atts);
+          if (reqId) {
+            store.setConversationActiveRequest(convId, reqId);
+          }
+        }
+        break;
+      }
+      case "draft_sync": {
+        const nextDraft = typeof env.payload.draft === "string" ? env.payload.draft : "";
+        if ((store.draftsByConversation[convId] ?? "") !== nextDraft) {
+          store.setDraft(convId, nextDraft);
+        }
+        break;
+      }
       case "chat_chunk": {
         const chunkReqId = reqId || "stream";
         const expectedReq = store.activeRequestsByConversation[convId];
@@ -345,7 +474,12 @@ class DesktopBackendClient {
         const tools = (env.payload.tools_used as string[]) || [];
         const ms = typeof env.payload.total_duration_ms === "number" ? env.payload.total_duration_ms : undefined;
         store.finalizeAssistantMessage(doneReqId, speaker, content, tools, ms, convId, pid, msgId);
-        if (store.preferences.auto_speak_replies && content.trim() && !store.mic.muted) {
+        const shouldSpeak =
+          !env.payload.spoken &&
+          (store.preferences.auto_speak_replies ||
+            Boolean(store.appSettings?.voice.auto_speak_replies) ||
+            Boolean(store.appSettings?.voice.speak_typed_replies));
+        if (shouldSpeak && content.trim() && !store.mic.muted) {
           this.speakMessage(msgId || `assistant-${doneReqId}`, content);
         }
         break;
@@ -368,11 +502,46 @@ class DesktopBackendClient {
         }
         const p = env.payload.progress;
         store.setTaskProgress(typeof p === "number" && Number.isFinite(p) ? p : null);
+        store.addAgentEvent({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          task_id: typeof env.payload.task_id === "string" ? env.payload.task_id : null,
+          step_id: typeof env.payload.step_id === "string" ? env.payload.step_id : null,
+          state: typeof env.payload.state === "string" ? env.payload.state : null,
+          event: typeof env.payload.event === "string" ? env.payload.event : null,
+          message: msg || String(env.payload.event || "Task update"),
+          progress: typeof p === "number" && Number.isFinite(p) ? p : null,
+          timestamp: env.timestamp || new Date().toISOString(),
+        });
+        const evState = typeof env.payload.state === "string" ? env.payload.state.toLowerCase() : "";
+        if (evState === "completed") {
+          this.maybeNotify(
+            "task_completed",
+            "JARVIS Task Completed",
+            "Your requested task finished."
+          );
+        } else if (evState === "failed") {
+          this.maybeNotify(
+            "task_failed",
+            "JARVIS Task Failed",
+            "A requested task encountered an error."
+          );
+        }
+        break;
+      }
+      case "timer_completed": {
+        const label = String(env.payload?.kind || "Timer");
+        this.maybeNotify("timer_completed", `${label} Finished`, "Your requested timer has completed.");
         break;
       }
       case "approval_required": {
         store.setPendingApproval(env.payload as unknown as PendingApproval);
         store.setOperationalState("approval");
+        store.bumpAgentTasksVersion();
+        this.maybeNotify(
+          "permission_required",
+          "Approval Required",
+          "JARVIS is waiting for your authorization."
+        );
         break;
       }
       case "request_cancelled": {
@@ -404,6 +573,13 @@ class DesktopBackendClient {
         store.setError(env.error || "Unknown backend error.");
         if (!reqId || !this.cancelledRequestIds.has(reqId)) {
           store.setOperationalState("error");
+        }
+        break;
+      }
+      case "settings_updated": {
+        const cfg = env.payload?.settings as FullAppSettings | undefined;
+        if (cfg) {
+          store.setAppSettings(cfg);
         }
         break;
       }
@@ -448,7 +624,9 @@ class DesktopBackendClient {
     const assistantMsgId = `assistant-${reqId}`;
     store.setError(null);
     store.setConversationActiveRequest(cid, reqId);
-    store.setInterfaceMode("chat");
+    if (!this.floatingView) {
+      store.setInterfaceMode("chat");
+    }
 
     if (!opts?.regenerate) {
       store.addUserMessage(
@@ -458,6 +636,7 @@ class DesktopBackendClient {
         staged
       );
       store.setDraft(cid, "");
+      this.sendDraftSync(cid, "");
       store.clearStagedAttachments(cid);
     }
 
@@ -546,9 +725,27 @@ class DesktopBackendClient {
     return res.conversations;
   }
 
-  async createNewConversation(opts?: { temporary?: boolean; title?: string }): Promise<ConversationSummary | null> {
+  sendDraftSync(cid: string, draft: string): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (this.draftSyncTimer !== null) {
+      window.clearTimeout(this.draftSyncTimer);
+    }
+    this.draftSyncTimer = window.setTimeout(() => {
+      this.draftSyncTimer = null;
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.sendEnvelope("draft_sync", { conversation_id: cid, draft });
+      }
+    }, 180);
+  }
+
+  async createNewConversation(opts?: {
+    temporary?: boolean;
+    title?: string;
+    switchToChatMode?: boolean;
+  }): Promise<ConversationSummary | null> {
     const store = useAssistantStore.getState();
     const temporary = Boolean(opts?.temporary);
+    const shouldExpand = opts?.switchToChatMode ?? !this.floatingView;
     try {
       const res = await this.fetchJson<{ conversation: ConversationSummary }>("/desktop/conversations", {
         method: "POST",
@@ -564,28 +761,34 @@ class DesktopBackendClient {
       }
       store.setConversationMessages(conv.id, []);
       store.setActiveConversation(conv.id, temporary);
-      store.setInterfaceMode("chat");
+      if (shouldExpand) {
+        store.setInterfaceMode("chat");
+      }
       return conv;
     } catch {
       const cid = `${temporary ? "tmp" : "conv"}-${Date.now()}`;
       store.setActiveConversation(cid, temporary);
-      store.setInterfaceMode("chat");
+      if (shouldExpand) {
+        store.setInterfaceMode("chat");
+      }
       return null;
     }
   }
 
   async openConversation(
     cid: string,
-    opts?: { switchToChatMode?: boolean }
+    opts?: { switchToChatMode?: boolean; activate?: boolean }
   ): Promise<void> {
     const store = useAssistantStore.getState();
+    const activateFlag = opts?.activate !== false;
     const data = await this.fetchJson<{ conversation: ConversationSummary; messages: ChatMessage[] }>(
-      `/desktop/conversations/${encodeURIComponent(cid)}?activate=true`
+      `/desktop/conversations/${encodeURIComponent(cid)}?activate=${activateFlag ? "true" : "false"}`
     );
     store.upsertConversationSummary(data.conversation);
     store.setConversationMessages(cid, data.messages);
     store.setActiveConversation(cid, false);
-    if (opts?.switchToChatMode !== false) {
+    const shouldExpand = opts?.switchToChatMode ?? !this.floatingView;
+    if (shouldExpand) {
       store.setInterfaceMode("chat");
     }
   }
@@ -680,7 +883,9 @@ class DesktopBackendClient {
     }
   }
 
-  async captureScreenToComposer(): Promise<AttachmentMeta> {
+  async captureScreenToComposer(
+    mode: "active_window" | "full_display" = "active_window"
+  ): Promise<AttachmentMeta> {
     const store = useAssistantStore.getState();
     const cid = store.activeConversationId;
     const res = await this.fetchJson<{ attachment: AttachmentMeta }>("/desktop/capture/screen", {
@@ -688,6 +893,7 @@ class DesktopBackendClient {
       body: JSON.stringify({
         conversation_id: cid,
         temporary: store.activeConversationTemporary,
+        mode,
       }),
     });
     store.addStagedAttachment(cid, res.attachment);
@@ -809,6 +1015,390 @@ class DesktopBackendClient {
     this.ws?.close();
     this.ws = null;
     this.initialized = false;
+  }
+
+  // ------------------------------------------------------------------
+  // Phase 9.8: Memory Management Dashboard API
+  // ------------------------------------------------------------------
+
+  async getMemoryStats(): Promise<MemoryStats> {
+    return this.fetchJson<MemoryStats>("/memory/stats");
+  }
+
+  async listMemories(params?: {
+    ui_category?: MemoryUiCategory | "all";
+    limit?: number;
+  }): Promise<MemoryItem[]> {
+    const qs = new URLSearchParams();
+    if (params?.ui_category && params.ui_category !== "all") {
+      qs.set("ui_category", params.ui_category);
+    }
+    qs.set("limit", String(params?.limit ?? 300));
+    return this.fetchJson<MemoryItem[]>(`/memory?${qs.toString()}`);
+  }
+
+  async searchMemories(query: string, limit = 40): Promise<MemoryItem[]> {
+    const qs = new URLSearchParams({ q: query, limit: String(limit) });
+    return this.fetchJson<MemoryItem[]>(`/memory/search?${qs.toString()}`);
+  }
+
+  async addMemoryEntry(payload: {
+    content: string;
+    category?: string;
+    ui_category?: MemoryUiCategory;
+    pinned?: boolean;
+  }): Promise<MemoryItem> {
+    return this.fetchJson<MemoryItem>("/memory", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async updateMemoryEntry(
+    memoryId: string,
+    updates: {
+      content?: string;
+      category?: string;
+      ui_category?: MemoryUiCategory;
+      pinned?: boolean;
+    }
+  ): Promise<MemoryItem> {
+    return this.fetchJson<MemoryItem>(
+      `/memory/${encodeURIComponent(memoryId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(updates),
+      }
+    );
+  }
+
+  async deleteMemoryEntry(memoryId: string): Promise<{ deleted: boolean }> {
+    return this.fetchJson<{ deleted: boolean }>(`/memory/${encodeURIComponent(memoryId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  async bulkDeleteMemories(ids: string[]): Promise<{ deleted: number }> {
+    return this.fetchJson<{ deleted: number }>("/memory/bulk-delete", {
+      method: "POST",
+      body: JSON.stringify({ ids }),
+    });
+  }
+
+  async clearMemories(opts: {
+    ui_category?: MemoryUiCategory;
+    all?: boolean;
+  }): Promise<{ cleared: number }> {
+    return this.fetchJson<{ cleared: number }>("/memory/clear", {
+      method: "POST",
+      body: JSON.stringify({ ...opts, confirm: true }),
+    });
+  }
+
+  async setMemoryEnabled(enabled: boolean): Promise<{ enabled: boolean }> {
+    return this.fetchJson<{ enabled: boolean }>(enabled ? "/memory/enable" : "/memory/disable", {
+      method: "POST",
+    });
+  }
+
+  async exportMemoriesJson(): Promise<MemoryExportPayload> {
+    return this.fetchJson<MemoryExportPayload>("/memory/export-json");
+  }
+
+  async importMemoriesJson(
+    memories: Array<Record<string, unknown>>
+  ): Promise<{ imported: number; skipped: number }> {
+    return this.fetchJson<{ imported: number; skipped: number }>("/memory/import", {
+      method: "POST",
+      body: JSON.stringify({ memories }),
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // Phase 9.8: Computer Vision Dashboard API
+  // ------------------------------------------------------------------
+
+  async getVisionStatus(): Promise<VisionStatus> {
+    return this.fetchJson<VisionStatus>("/vision/status");
+  }
+
+  async listVisionWindows(): Promise<VisionWindowInfo[]> {
+    const res = await this.fetchJson<{ windows: VisionWindowInfo[] }>("/vision/windows");
+    return res.windows || [];
+  }
+
+  async listVisionCameras(): Promise<{ cameras: VisionCameraInfo[]; active: boolean }> {
+    return this.fetchJson<{ cameras: VisionCameraInfo[]; active: boolean }>("/vision/camera/list");
+  }
+
+  async startVisionCamera(deviceIndex?: number): Promise<Record<string, unknown>> {
+    const qs = deviceIndex !== undefined ? `?device_index=${encodeURIComponent(String(deviceIndex))}` : "";
+    return this.fetchJson<Record<string, unknown>>(`/vision/camera/start${qs}`, {
+      method: "POST",
+    });
+  }
+
+  async stopVisionCamera(): Promise<Record<string, unknown>> {
+    return this.fetchJson<Record<string, unknown>>("/vision/camera/stop", {
+      method: "POST",
+    });
+  }
+
+  getCameraWsUrl(): string | null {
+    if (!this.info?.ws_url) return null;
+    const base = this.info.ws_url.replace(/\/ws\/desktop(?:\?.*)?$/, "");
+    const qs = new URLSearchParams();
+    if (this.info.token) qs.set("token", this.info.token);
+    return `${base}/vision/camera/ws?${qs.toString()}`;
+  }
+
+  getCameraStreamUrl(): string | null {
+    if (!this.info?.url) return null;
+    const qs = new URLSearchParams();
+    if (this.info.token) qs.set("token", this.info.token);
+    qs.set("t", String(Date.now()));
+    return `${this.info.url}/vision/camera/stream?${qs.toString()}`;
+  }
+
+  async getCameraFrame(): Promise<VisionCameraFrameResult> {
+    return this.fetchJson<VisionCameraFrameResult>("/vision/camera/frame");
+  }
+
+  async observeCamera(prompt = "Describe what you see concisely."): Promise<VisionAnalysisResult> {
+    const qs = new URLSearchParams({ prompt });
+    return this.fetchJson<VisionAnalysisResult>(`/vision/camera/observe?${qs.toString()}`, {
+      method: "POST",
+    });
+  }
+
+  async captureScreenPreview(payload: {
+    mode: "active_window" | "selected_window" | "full_display" | "region";
+    window_id?: number;
+    region?: { x: number; y: number; width: number; height: number };
+  }): Promise<VisionScreenCaptureResult> {
+    return this.fetchJson<VisionScreenCaptureResult>("/vision/screen/capture", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async analyzeCapturedScreen(payload: {
+    frame_id: string;
+    prompt?: string;
+    mode?: "analyze" | "ocr";
+  }): Promise<VisionAnalysisResult> {
+    return this.fetchJson<VisionAnalysisResult>("/vision/screen/analyze", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async analyzeUploadedImage(payload: {
+    image_base64: string;
+    filename?: string;
+    prompt?: string;
+    mode?: "analyze" | "ocr";
+  }): Promise<VisionAnalysisResult> {
+    return this.fetchJson<VisionAnalysisResult>("/vision/image/analyze", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // Phase 9.8: Live Agent Activity Dashboard API
+  // ------------------------------------------------------------------
+
+  async listAgentTasks(limit = 60): Promise<AgentTaskItem[]> {
+    const res = await this.fetchJson<AgentTaskItem[] | { tasks?: AgentTaskItem[] }>(
+      `/agent/tasks?limit=${encodeURIComponent(String(limit))}`
+    );
+    return Array.isArray(res) ? res : res.tasks || [];
+  }
+
+  async getAgentTask(taskId: string): Promise<AgentTaskItem> {
+    return this.fetchJson<AgentTaskItem>(`/agent/tasks/${encodeURIComponent(taskId)}`);
+  }
+
+  async createAgentTask(payload: {
+    objective: string;
+    autonomy_mode?: "assisted" | "intelligent" | "autonomous";
+    session_id?: string;
+  }): Promise<Record<string, unknown>> {
+    const qs = new URLSearchParams({ objective: payload.objective });
+    if (payload.autonomy_mode) qs.set("autonomy_mode", payload.autonomy_mode);
+    if (payload.session_id) qs.set("session_id", payload.session_id);
+    return this.fetchJson<Record<string, unknown>>(`/agent/tasks?${qs.toString()}`, {
+      method: "POST",
+    });
+  }
+
+  async cancelAgentTask(taskId: string): Promise<Record<string, unknown>> {
+    const res = await this.fetchJson<Record<string, unknown>>(
+      `/agent/tasks/${encodeURIComponent(taskId)}/cancel`,
+      { method: "POST" }
+    );
+    useAssistantStore.getState().bumpAgentTasksVersion();
+    return res;
+  }
+
+  async pauseAgentTask(taskId: string): Promise<Record<string, unknown>> {
+    const res = await this.fetchJson<Record<string, unknown>>(
+      `/agent/tasks/${encodeURIComponent(taskId)}/pause`,
+      { method: "POST" }
+    );
+    useAssistantStore.getState().bumpAgentTasksVersion();
+    return res;
+  }
+
+  async resumeAgentTask(taskId: string): Promise<Record<string, unknown>> {
+    const res = await this.fetchJson<Record<string, unknown>>(
+      `/agent/tasks/${encodeURIComponent(taskId)}/resume`,
+      { method: "POST" }
+    );
+    useAssistantStore.getState().bumpAgentTasksVersion();
+    return res;
+  }
+
+  async retryAgentTask(taskId: string): Promise<Record<string, unknown>> {
+    const res = await this.fetchJson<Record<string, unknown>>(
+      `/agent/tasks/${encodeURIComponent(taskId)}/retry`,
+      { method: "POST" }
+    );
+    useAssistantStore.getState().bumpAgentTasksVersion();
+    return res;
+  }
+
+  async clearAgentHistory(taskIds?: string[]): Promise<{ deleted: number }> {
+    const res = await this.fetchJson<{ deleted: number }>("/agent/tasks/clear", {
+      method: "POST",
+      body: JSON.stringify({ task_ids: taskIds ?? null, confirm: true }),
+    });
+    useAssistantStore.getState().bumpAgentTasksVersion();
+    return res;
+  }
+
+  async listToolApprovals(): Promise<PendingApproval[]> {
+    const res = await this.fetchJson<PendingApproval[] | { pending?: PendingApproval[] }>(
+      "/tools/approvals"
+    );
+    return Array.isArray(res) ? res : res.pending || [];
+  }
+
+  async decideToolApproval(approvalId: string, decision: "approve" | "deny"): Promise<void> {
+    const store = useAssistantStore.getState();
+    const pending = store.pendingApproval;
+    if (pending && (!pending.approval_id || pending.approval_id === approvalId)) {
+      this.resolveApproval(decision);
+      store.bumpAgentTasksVersion();
+      return;
+    }
+    const endpoint =
+      decision === "approve"
+        ? `/tools/approve/${encodeURIComponent(approvalId)}`
+        : `/tools/deny/${encodeURIComponent(approvalId)}`;
+    await this.fetchJson(endpoint, { method: "POST" });
+    store.bumpAgentTasksVersion();
+  }
+
+  // ------------------------------------------------------------------
+  // Phase 9.9: Centralized Desktop Settings, Export/Import & Preview
+  // ------------------------------------------------------------------
+
+  async loadFullSettings(): Promise<{
+    settings: FullAppSettings;
+    runtime: SettingsRuntimeInfo;
+  } | null> {
+    try {
+      const res = await this.fetchJson<{
+        settings: FullAppSettings;
+        runtime: SettingsRuntimeInfo;
+      }>("/desktop/settings");
+      const store = useAssistantStore.getState();
+      store.setAppSettings(res.settings);
+      store.setSettingsRuntime(res.runtime);
+      this.syncFloatingFromAppSettings(res.settings);
+      return res;
+    } catch {
+      return null;
+    }
+  }
+
+  async patchFullSettings(updates: Record<string, unknown>): Promise<FullAppSettings> {
+    const res = await this.fetchJson<{ settings: FullAppSettings; saved: boolean }>(
+      "/desktop/settings",
+      {
+        method: "PATCH",
+        body: JSON.stringify(updates),
+      }
+    );
+    useAssistantStore.getState().setAppSettings(res.settings);
+    return res.settings;
+  }
+
+  private syncFloatingFromAppSettings(s: FullAppSettings): void {
+    const f = s.floating;
+    useFloatingStore.getState().updatePrefs({
+      orbSize: f.orb_size,
+      idleOpacity: f.orb_opacity,
+      alwaysOnTop: f.always_on_top,
+      positionLocked: f.position_locked,
+      edgeSnap: f.edge_snap,
+      excludeFromCapture: f.exclude_from_capture,
+      responseBubblesEnabled: f.response_bubbles_enabled,
+    });
+  }
+
+  async resetFullSettings(category?: string): Promise<FullAppSettings> {
+    const res = await this.fetchJson<{ settings: FullAppSettings; reset: boolean }>(
+      "/desktop/settings/reset",
+      {
+        method: "POST",
+        body: JSON.stringify({ category: category || null, confirm: true }),
+      }
+    );
+    useAssistantStore.getState().setAppSettings(res.settings);
+    if (!category || category === "floating") {
+      this.syncFloatingFromAppSettings(res.settings);
+      if (category === "floating") {
+        useFloatingStore.getState().updatePrefs({ savedPosition: null });
+      }
+    }
+    return res.settings;
+  }
+
+  async exportFullSettings(): Promise<Record<string, unknown>> {
+    return this.fetchJson<Record<string, unknown>>("/desktop/settings/export");
+  }
+
+  async importFullSettings(payload: Record<string, unknown>): Promise<FullAppSettings> {
+    const res = await this.fetchJson<{ settings: FullAppSettings; imported: boolean }>(
+      "/desktop/settings/import",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
+    useAssistantStore.getState().setAppSettings(res.settings);
+    this.syncFloatingFromAppSettings(res.settings);
+    return res.settings;
+  }
+
+  async previewVoiceSample(payload: {
+    personality_id: string;
+    voice?: string;
+    speed?: number;
+    volume?: number;
+    text?: string;
+  }): Promise<void> {
+    await this.fetchJson("/voice/preview", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async getDiagnostics(): Promise<Record<string, unknown>> {
+    return this.fetchJson<Record<string, unknown>>("/desktop/diagnostics");
   }
 }
 

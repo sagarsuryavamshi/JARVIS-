@@ -1,10 +1,11 @@
-import { memo, useMemo, useState, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
 import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { Check, Copy, Download, Maximize2, Minimize2, WrapText } from "lucide-react";
+import { useAssistantStore } from "../stores/assistantStore";
 
 const EXT_MAP: Record<string, string> = {
   python: "py",
@@ -59,9 +60,16 @@ function CodeBlock({
   children?: ReactNode;
   onSaveFile?: (filename: string, content: string) => void;
 }) {
+  const defaultCodeWrap = useAssistantStore(
+    (s) => s.appSettings?.chat.code_line_wrap ?? false
+  );
   const [copied, setCopied] = useState(false);
-  const [wrapped, setWrapped] = useState(false);
+  const [wrapped, setWrapped] = useState(defaultCodeWrap);
   const [expanded, setExpanded] = useState(false);
+
+  useEffect(() => {
+    setWrapped(defaultCodeWrap);
+  }, [defaultCodeWrap]);
 
   const match = /language-([a-zA-Z0-9_+#-]+)/.exec(className || "");
   const lang = (match?.[1] || "text").toLowerCase();
@@ -144,7 +152,7 @@ function CodeBlock({
         }`}
       >
         <pre
-          className={`m-0 px-3.5 py-3 text-[12.5px] leading-[1.55] font-mono ${
+          className={`m-0 px-3.5 py-3 text-[0.88em] leading-[1.55] font-mono ${
             wrapped ? "whitespace-pre-wrap break-words" : "whitespace-pre"
           }`}
         >
@@ -165,7 +173,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   onSaveFile,
 }: MarkdownRendererProps) {
   return (
-    <div className="jarvis-markdown text-[14px] leading-[1.62] text-neutral-200 break-words">
+    <div className="jarvis-markdown text-[1em] leading-[1.62] text-neutral-200 break-words">
       <ReactMarkdown
         remarkPlugins={[remarkGfm, remarkMath]}
         rehypePlugins={[rehypeKatex, [rehypeHighlight, { detect: true, ignoreMissing: true }]]}
@@ -195,7 +203,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
             return (
               <code
                 {...rest}
-                className={`${className || ""} rounded bg-neutral-800/90 px-1.5 py-0.5 text-[12.5px] font-mono text-neutral-100`}
+                className={`${className || ""} rounded bg-neutral-800/90 px-1.5 py-0.5 text-[0.88em] font-mono text-neutral-100`}
               >
                 {children}
               </code>

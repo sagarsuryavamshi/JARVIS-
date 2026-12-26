@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -28,6 +29,7 @@ class CameraManager:
         self.device_index = default_device_index
         self._active = bool(enabled)
         self._cap = None
+        self._cap_lock = threading.Lock()
 
     @property
     def is_active(self) -> bool:
@@ -109,14 +111,40 @@ class CameraManager:
 
     def stop(self) -> Dict[str, Any]:
         """Immediately release camera hardware handle and mark session inactive."""
-        if self._cap is not None:
-            try:
-                self._cap.release()
-            except Exception:
-                pass
-            self._cap = None
-        self._active = False
+        with self._cap_lock:
+            if self._cap is not None:
+                try:
+                    self._cap.release()
+                except Exception:
+                    pass
+                self._cap = None
+            self._active = False
         return self.status()
+
+    def read_jpeg_bytes(self, max_width: int = 840, quality: int = 75) -> Optional[bytes]:
+        """Read a single frame directly in memory and encode as JPEG for smooth live preview."""
+        if not self._active or self._cap is None:
+            return None
+        import cv2
+
+        with self._cap_lock:
+            if not self._active or self._cap is None:
+                return None
+            ok, frame = self._cap.read()
+        if not ok or frame is None:
+            return None
+        h, w = frame.shape[:2]
+        if w > max_width and max_width > 0:
+            scale = max_width / float(w)
+            frame = cv2.resize(
+                frame,
+                (max_width, max(1, int(round(h * scale)))),
+                interpolation=cv2.INTER_AREA,
+            )
+        ok_enc, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+        if not ok_enc:
+            return None
+        return buf.tobytes()
 
     async def capture_frame(self, keep_temp: bool = False) -> Path:
         """Capture a single frame from an active camera session."""
@@ -126,11 +154,12 @@ class CameraManager:
         import cv2
 
         def _grab() -> Path:
-            assert self._cap is not None
-            # Drain a couple frames for auto-exposure stability
-            ok, frame = False, None
-            for _ in range(3):
-                ok, frame = self._cap.read()
+            with self._cap_lock:
+                if self._cap is None or not self._active:
+                    raise RuntimeError("Camera is turned off. Explicitly enable the camera first.")
+                ok, frame = False, None
+                for _ in range(2):
+                    ok, frame = self._cap.read()
             if not ok or frame is None:
                 raise RuntimeError("Failed to read frame from camera.")
             out_path = self.scratch_dir / f"cam_{int(time.time() * 1000)}.jpg"

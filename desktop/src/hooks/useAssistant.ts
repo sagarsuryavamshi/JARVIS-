@@ -89,7 +89,10 @@ export function useConversation() {
     activeRequestId,
     isStreaming: activeRequestId !== null,
     draft,
-    setDraft: (text: string) => setDraft(activeConversationId, text),
+    setDraft: (text: string) => {
+      setDraft(activeConversationId, text);
+      backendClient.sendDraftSync(activeConversationId, text);
+    },
     stagedAttachments,
     speakingMessageId,
     open,
@@ -97,8 +100,10 @@ export function useConversation() {
     clearMessages: () => clearMessages(activeConversationId),
     sendMessage: (text: string) => backendClient.sendMessage(text),
     cancelRequest: () => backendClient.cancelActiveRequest(activeConversationId),
-    newConversation: (temporary = false) => backendClient.createNewConversation({ temporary }),
-    openConversation: (cid: string) => backendClient.openConversation(cid),
+    newConversation: (temporary = false, opts?: { switchToChatMode?: boolean }) =>
+      backendClient.createNewConversation({ temporary, ...opts }),
+    openConversation: (cid: string, opts?: { switchToChatMode?: boolean }) =>
+      backendClient.openConversation(cid, opts),
     searchConversations: (q: string) => backendClient.loadConversations(q),
     renameConversation: (cid: string, title: string) => backendClient.renameConversation(cid, title),
     pinConversation: (cid: string, pinned: boolean) => backendClient.togglePinConversation(cid, pinned),
@@ -113,7 +118,8 @@ export function useConversation() {
     uploadFile: (file: File | Blob, name: string) =>
       backendClient.uploadAttachmentFile(file, name, activeConversationId),
     removeAttachment: (attId: string) => backendClient.removeAttachment(attId, activeConversationId),
-    captureScreen: () => backendClient.captureScreenToComposer(),
+    captureScreen: (mode?: "active_window" | "full_display") =>
+      backendClient.captureScreenToComposer(mode),
     captureCamera: () => backendClient.captureCameraToComposer(),
     saveCodeFile: (filename: string, content: string) => backendClient.saveCodeFile(filename, content),
   };

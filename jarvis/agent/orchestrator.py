@@ -30,6 +30,7 @@ from jarvis.tools.security import (
     EmergencyStopActiveError,
     RiskLevel,
     canonical_args_hash,
+    redact_sensitive_args,
 )
 
 if TYPE_CHECKING:
@@ -174,6 +175,7 @@ class AgentOrchestrator:
         personality_id: str = "jarvis",
         autonomy_mode: Optional[AutonomyMode] = None,
         prebuilt_plan: Optional[ExecutionPlan] = None,
+        plan_think: bool = False,
     ) -> AgentTask:
         """Create a persistent task, plan it, and execute according to autonomy mode."""
         self.tools.emergency_stop.check()
@@ -196,7 +198,7 @@ class AgentOrchestrator:
             plan = (
                 validate_plan(prebuilt_plan, self.tools, max_steps=self.max_steps)
                 if prebuilt_plan is not None
-                else await self.planner.create_plan(task.objective)
+                else await self.planner.create_plan(task.objective, think=plan_think)
             )
             task.plan = plan
             task.add_history("planned", f"Created {len(plan.steps)}-step plan.")
@@ -286,6 +288,88 @@ class AgentOrchestrator:
         await self.store.save(task)
         self._emit(task, "cancelled", "Task cancelled.")
         return task
+
+    async def retry_task(self, task_id: str, personality_id: Optional[str] = None) -> AgentTask:
+        """Retry a failed, partially completed, or cancelled task without re-running completed non-idempotent steps."""
+        task = await self.get_task(task_id)
+        if task is None:
+            raise KeyError(f"Task '{task_id}' not found.")
+        if task.state not in (
+            AgentTaskState.FAILED,
+            AgentTaskState.PARTIALLY_COMPLETED,
+            AgentTaskState.CANCELLED,
+        ):
+            raise ValueError(f"Task '{task_id}' in state {task.state.value} cannot be retried.")
+
+        self._cancel_flags.discard(task_id)
+        self._pause_flags.discard(task_id)
+        self._active_tasks[task.task_id] = task
+        executed_non_idem: Set[str] = set()
+        if task.plan:
+            for s in task.plan.steps:
+                if s.status == StepStatus.COMPLETED and not s.idempotent:
+                    executed_non_idem.add(s.step_id)
+                elif s.status in (StepStatus.FAILED, StepStatus.CANCELLED, StepStatus.WAITING_FOR_APPROVAL):
+                    s.status = StepStatus.PENDING
+                    s.error = None
+        self._non_idempotent_executed[task.task_id] = executed_non_idem
+
+        if personality_id:
+            task.personality_id = personality_id
+        task.error = None
+        task.completed_at = None
+        task.pending_approval_id = None
+        task.pending_step_id = None
+        task.add_history("retried", "Retrying incomplete steps without repeating completed external actions.")
+
+        if task.plan is None:
+            try:
+                task.plan = await self.planner.create_plan(task.objective)
+            except Exception as exc:
+                task.state = AgentTaskState.FAILED
+                task.error = f"Re-planning failed: {exc}"
+                task.final_summary = task.error
+                task.completed_at = utc_now_iso()
+                await self.store.save(task)
+                self._emit(task, "failed", task.error)
+                return task
+
+        return await self._execute_loop(task)
+
+    async def clear_finished_tasks(
+        self,
+        task_ids: Optional[List[str]] = None,
+    ) -> int:
+        """Delete finished (completed/failed/cancelled) task records without interrupting running tasks."""
+        finished_states = {
+            AgentTaskState.COMPLETED,
+            AgentTaskState.PARTIALLY_COMPLETED,
+            AgentTaskState.FAILED,
+            AgentTaskState.CANCELLED,
+        }
+        all_tasks = await self.store.list_tasks(limit=200)
+        target_set = {t.strip() for t in (task_ids or []) if t.strip()}
+        deleted = 0
+        for t in all_tasks:
+            if t.state not in finished_states:
+                continue
+            if target_set and t.task_id not in target_set:
+                continue
+            if await self.store.delete(t.task_id):
+                self._active_tasks.pop(t.task_id, None)
+                deleted += 1
+        return deleted
+
+    @staticmethod
+    def sanitize_task_for_api(task: AgentTask) -> Dict[str, Any]:
+        """Serialize a task with sensitive tool arguments redacted for dashboard display."""
+        payload = task.model_dump()
+        plan = payload.get("plan")
+        if isinstance(plan, dict) and isinstance(plan.get("steps"), list):
+            for step in plan["steps"]:
+                if isinstance(step, dict) and isinstance(step.get("arguments"), dict):
+                    step["arguments"] = redact_sensitive_args(step["arguments"])
+        return payload
 
     def _resolve_step_arguments(self, task: AgentTask, step: PlanStep) -> Dict[str, Any]:
         """Resolve `{{step_id.output}}` references from this task's own isolated steps only."""

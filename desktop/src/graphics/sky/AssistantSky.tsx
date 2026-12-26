@@ -2,7 +2,14 @@ import { useLayoutEffect, useRef } from 'react'
 import type { RefObject } from 'react'
 import type { AudioMetrics } from '../../types/assistant'
 import { createOrb } from './orb.js'
-import type { OrbController, OrbState, Personality } from './orb.js'
+import type {
+  OrbAnimationVisualConfig,
+  OrbController,
+  OrbState,
+  OrbVisualColors,
+  Personality,
+  StarlightVisualConfig,
+} from './orb.js'
 
 export type MeterCallback = (
   mic: number,
@@ -20,8 +27,12 @@ export interface AssistantSkyProps {
   progress?: number | null
   visible?: boolean
   stars?: boolean
+  transparent?: boolean
   /** Omit for the system preference. */
   reduced?: boolean
+  orbColors?: OrbVisualColors
+  starlight?: StarlightVisualConfig
+  animConfig?: OrbAnimationVisualConfig
   /** Stable adapter to an existing audio meter. Must return its unsubscribe function. */
   subscribeLevels?: (update: MeterCallback) => () => void
   /** Increment only to explicitly replay the launch. */
@@ -35,12 +46,25 @@ export interface AssistantSkyProps {
 export function AssistantSky(props: AssistantSkyProps) {
   const {
     anchor, personality, state, docked = false, executing = false, progress = null, visible = true, stars = true,
-    reduced, subscribeLevels, replayKey = 0, layoutKey = 0
+    transparent = false, reduced, orbColors, starlight, animConfig, subscribeLevels, replayKey = 0, layoutKey = 0
   } = props
   const host = useRef<HTMLDivElement>(null)
   const view = useRef<OrbController | null>(null)
   const replay = useRef(replayKey)
-  const initial = useRef({ personality, state, docked, executing, progress, visible, stars, reduced })
+  const initial = useRef({
+    personality,
+    state,
+    docked,
+    executing,
+    progress,
+    visible,
+    stars,
+    transparent,
+    reduced,
+    orbColors,
+    starlight,
+    animConfig,
+  })
   useLayoutEffect(() => {
     if (!host.current) return
     const orb = createOrb(host.current, { ...initial.current, anchor: anchor.current ?? undefined })
@@ -48,8 +72,21 @@ export function AssistantSky(props: AssistantSkyProps) {
     return () => { view.current = null; orb.dispose() }
   }, [anchor])
   useLayoutEffect(() => {
-    view.current?.update({ personality, state, docked, executing, progress, visible, stars, reduced })
-  }, [anchor, personality, state, docked, executing, progress, visible, stars, reduced])
+    view.current?.update({
+      personality,
+      state,
+      docked,
+      executing,
+      progress,
+      visible,
+      stars,
+      transparent,
+      reduced,
+      orbColors,
+      starlight,
+      animConfig,
+    })
+  }, [anchor, personality, state, docked, executing, progress, visible, stars, transparent, reduced, orbColors, starlight, animConfig])
   useLayoutEffect(() => {
     if (!subscribeLevels || !visible || (state !== 'listening' && state !== 'speaking')) {
       view.current?.audio(0, 0, 0)

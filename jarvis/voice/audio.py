@@ -5,11 +5,16 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import os
 import queue as thread_queue
+import shutil
+import subprocess
+import tempfile
 import threading
 import time
+import wave
 from dataclasses import dataclass
-from typing import Callable, Optional, Tuple, Union
+from typing import Any, Callable, Optional, Tuple, Union
 
 import numpy as np
 
@@ -154,7 +159,7 @@ class MicrophoneStream:
         self._queue = asyncio.Queue(maxsize=self.max_queue_frames)
         self._running = True
 
-        try:
+        def _open_stream() -> None:
             in_info = sd.query_devices(device=self.device, kind="input")
             native_sr = int(round(float(in_info.get("default_samplerate", self.sample_rate))))
             self._device_sample_rate = native_sr if native_sr >= self.sample_rate else self.sample_rate
@@ -162,8 +167,7 @@ class MicrophoneStream:
                 self.chunk_samples,
                 int(round(self.chunk_samples * (self._device_sample_rate / float(self.sample_rate)))),
             )
-
-            self._stream = sd.InputStream(
+            stream = sd.InputStream(
                 samplerate=self._device_sample_rate,
                 channels=1,
                 dtype="float32",
@@ -171,7 +175,11 @@ class MicrophoneStream:
                 device=self.device,
                 callback=self._callback,
             )
-            self._stream.start()
+            stream.start()
+            self._stream = stream
+
+        try:
+            await asyncio.to_thread(_open_stream)
         except Exception as exc:
             self._running = False
             self._stream = None
@@ -206,16 +214,19 @@ class MicrophoneStream:
                 break
 
     async def stop(self) -> None:
-        """Close and release the microphone stream."""
+        """Close and release the microphone stream without blocking the event loop."""
         self._running = False
-        if self._stream is not None:
-            try:
-                self._stream.stop()
-                self._stream.close()
-            except Exception as exc:
-                logger.debug("Error closing microphone stream: %s", exc)
-            finally:
-                self._stream = None
+        stream = self._stream
+        self._stream = None
+        if stream is not None:
+            def _close_stream() -> None:
+                try:
+                    stream.stop()
+                    stream.close()
+                except Exception as exc:
+                    logger.debug("Error closing microphone stream: %s", exc)
+
+            await asyncio.to_thread(_close_stream)
         self.flush()
 
 
@@ -376,6 +387,120 @@ class InterruptibleAudioPlayer:
         except Exception:
             return fallback_sr
 
+    def _open_output_stream_resilient(
+        self,
+        sd,
+        fallback_sr: int,
+    ) -> Tuple[object, int]:
+        """Open a PortAudio OutputStream, refreshing CoreAudio/PortAudio on PaErrorCode -9986."""
+        out_sr = self._query_output_samplerate(fallback_sr)
+        block_frames = max(256, int(out_sr * 0.025))
+        try:
+            stream = sd.OutputStream(
+                samplerate=out_sr,
+                channels=1,
+                dtype="float32",
+                device=self.output_device,
+                blocksize=block_frames,
+            )
+            return stream, out_sr
+        except Exception as first_exc:
+            logger.warning("PortAudio OutputStream failed (%s); refreshing CoreAudio session and retrying...", first_exc)
+            try:
+                if hasattr(sd, "_terminate") and hasattr(sd, "_initialize"):
+                    sd._terminate()
+                    sd._initialize()
+            except Exception:
+                pass
+            # Retry once on specified device, then on system default device (device=None)
+            for dev in (self.output_device, None):
+                try:
+                    info = sd.query_devices(device=dev, kind="output")
+                    native = int(round(float(info.get("default_samplerate", fallback_sr))))
+                    retry_sr = native if native > 0 else fallback_sr
+                    retry_block = max(256, int(retry_sr * 0.025))
+                    stream = sd.OutputStream(
+                        samplerate=retry_sr,
+                        channels=1,
+                        dtype="float32",
+                        device=dev,
+                        blocksize=retry_block,
+                    )
+                    return stream, retry_sr
+                except Exception:
+                    continue
+            raise first_exc
+
+    def _play_via_afplay(
+        self,
+        samples: np.ndarray,
+        sample_rate: int,
+        *,
+        meta: Any = None,
+        on_chunk_progress: Optional[Callable[[Any, float], None]] = None,
+    ) -> bool:
+        """Fallback macOS playback using `/usr/bin/afplay` if PortAudio HAL refuses OutputStream."""
+        afplay = shutil.which("afplay")
+        if not afplay:
+            raise AudioDeviceError("PortAudio failed and macOS `afplay` is unavailable.")
+        arr = np.asarray(samples, dtype=np.float32).flatten()
+        if arr.size == 0 or self._stop_event.is_set():
+            return not self._stop_event.is_set()
+        pcm16 = (np.clip(arr, -1.0, 1.0) * 32767.0).astype(np.int16)
+        fd, tmp_wav = tempfile.mkstemp(prefix="jarvis_play_", suffix=".wav")
+        os.close(fd)
+        proc = None
+        try:
+            with wave.open(tmp_wav, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(int(sample_rate))
+                wf.writeframes(pcm16.tobytes())
+            proc = subprocess.Popen([afplay, tmp_wav], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            duration_s = max(0.05, float(arr.size) / max(1, int(sample_rate)))
+            started_at = time.monotonic()
+            if meta is not None and on_chunk_progress is not None:
+                try:
+                    on_chunk_progress(meta, 0.0)
+                except Exception:
+                    pass
+            chunk_samples = max(256, int(sample_rate * 0.04))
+            idx = 0
+            while proc.poll() is None:
+                if self._stop_event.is_set():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        proc.kill()
+                    return False
+                if idx < arr.size:
+                    end = min(arr.size, idx + chunk_samples)
+                    self._emit_playback_chunk(arr[idx:end], int(sample_rate), 0.02)
+                    idx = end
+                if meta is not None and on_chunk_progress is not None:
+                    try:
+                        frac = min(0.95, (time.monotonic() - started_at) / duration_s)
+                        on_chunk_progress(meta, frac)
+                    except Exception:
+                        pass
+                time.sleep(0.04)
+            ok = proc.returncode == 0
+            if ok and meta is not None and on_chunk_progress is not None and not self._stop_event.is_set():
+                try:
+                    on_chunk_progress(meta, 1.0)
+                except Exception:
+                    pass
+            return ok
+        finally:
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+            if os.path.exists(tmp_wav):
+                try:
+                    os.unlink(tmp_wav)
+                except Exception:
+                    pass
+
     def _play_blocking(self, samples: np.ndarray, sample_rate: int) -> bool:
         """Play float32 samples synchronously in chunks; returns False if interrupted."""
         if samples.size == 0 or self._stop_event.is_set():
@@ -383,23 +508,21 @@ class InterruptibleAudioPlayer:
 
         import sounddevice as sd
 
-        out_sr = self._query_output_samplerate(sample_rate)
-        resampled = self._resample_for_output(samples, sample_rate, out_sr)
-        audio = np.asarray(resampled, dtype=np.float32).reshape(-1, 1)
-        block_frames = max(256, int(out_sr * 0.025))  # ~25 ms blocks
-        idx = 0
-        total = audio.shape[0]
-
         self._playing = True
         self._tts_analyzer.reset(self.profile_key)
         try:
-            with sd.OutputStream(
-                samplerate=out_sr,
-                channels=1,
-                dtype="float32",
-                device=self.output_device,
-                blocksize=block_frames,
-            ) as stream:
+            try:
+                stream, out_sr = self._open_output_stream_resilient(sd, sample_rate)
+            except Exception as exc:
+                logger.warning("PortAudio unavailable for OutputStream (%s); using macOS `afplay` fallback.", exc)
+                return self._play_via_afplay(samples, sample_rate)
+
+            resampled = self._resample_for_output(samples, sample_rate, out_sr)
+            audio = np.asarray(resampled, dtype=np.float32).reshape(-1, 1)
+            block_frames = max(256, int(out_sr * 0.025))  # ~25 ms blocks
+            idx = 0
+            total = audio.shape[0]
+            with stream:
                 try:
                     stream_latency = max(0.0, min(0.16, float(getattr(stream, "latency", 0.0) or 0.0)))
                 except (TypeError, ValueError):
@@ -425,7 +548,8 @@ class InterruptibleAudioPlayer:
 
     def _play_queue_blocking(
         self,
-        sync_queue: "thread_queue.Queue[Optional[Tuple[np.ndarray, int]]]",
+        sync_queue: "thread_queue.Queue[Any]",
+        on_chunk_progress: Optional[Callable[[Any, float], None]] = None,
     ) -> bool:
         """Play a sequence of audio buffers through one continuous OutputStream."""
         import sounddevice as sd
@@ -445,38 +569,65 @@ class InterruptibleAudioPlayer:
                 if item is None:
                     return True
 
-                samples, sample_rate = item
+                if isinstance(item, tuple) and len(item) == 3:
+                    samples, sample_rate, meta = item
+                else:
+                    samples, sample_rate = item
+                    meta = None
                 if samples.size == 0:
+                    if meta is not None and on_chunk_progress is not None:
+                        try:
+                            on_chunk_progress(meta, 1.0)
+                        except Exception:
+                            pass
                     continue
 
                 if stream is None or out_sr is None:
-                    out_sr = self._query_output_samplerate(sample_rate)
-                    block_frames = max(256, int(out_sr * 0.025))
-                    stream = sd.OutputStream(
-                        samplerate=out_sr,
-                        channels=1,
-                        dtype="float32",
-                        device=self.output_device,
-                        blocksize=block_frames,
-                    )
-                    stream.start()
                     try:
-                        stream_latency = max(0.0, min(0.16, float(getattr(stream, "latency", 0.0) or 0.0)))
-                    except (TypeError, ValueError):
-                        stream_latency = 0.0
+                        stream, out_sr = self._open_output_stream_resilient(sd, sample_rate)
+                        stream.start()
+                        try:
+                            stream_latency = max(0.0, min(0.16, float(getattr(stream, "latency", 0.0) or 0.0)))
+                        except (TypeError, ValueError):
+                            stream_latency = 0.0
+                    except Exception as exc:
+                        logger.warning("Continuous OutputStream unavailable (%s); falling back to `afplay`.", exc)
+                        if not self._play_via_afplay(
+                            samples,
+                            sample_rate,
+                            meta=meta,
+                            on_chunk_progress=on_chunk_progress,
+                        ):
+                            return False
+                        continue
 
                 resampled = self._resample_for_output(samples, sample_rate, out_sr)
                 audio = np.asarray(resampled, dtype=np.float32).reshape(-1, 1)
                 block_frames = max(256, int(out_sr * 0.025))
                 idx = 0
-                total = audio.shape[0]
-                while idx < total:
+                total = max(1, audio.shape[0])
+                if meta is not None and on_chunk_progress is not None:
+                    try:
+                        on_chunk_progress(meta, 0.0)
+                    except Exception:
+                        pass
+                while idx < audio.shape[0]:
                     if self._stop_event.is_set():
                         return False
-                    end = min(total, idx + block_frames)
+                    end = min(audio.shape[0], idx + block_frames)
                     self._emit_playback_chunk(audio[idx:end, 0], out_sr, stream_latency)
+                    if meta is not None and on_chunk_progress is not None:
+                        try:
+                            on_chunk_progress(meta, min(1.0, end / float(total)))
+                        except Exception:
+                            pass
                     stream.write(audio[idx:end])
                     idx = end
+                if meta is not None and on_chunk_progress is not None and not self._stop_event.is_set():
+                    try:
+                        on_chunk_progress(meta, 1.0)
+                    except Exception:
+                        pass
             return False
         finally:
             if stream is not None:
@@ -491,9 +642,10 @@ class InterruptibleAudioPlayer:
 
     async def play_stream(
         self,
-        sync_queue: "thread_queue.Queue[Optional[Tuple[np.ndarray, int]]]",
+        sync_queue: "thread_queue.Queue[Any]",
+        on_chunk_progress: Optional[Callable[[Any, float], None]] = None,
     ) -> bool:
         """Play prefetched audio chunks continuously with zero inter-sentence stream gaps."""
         if self._stop_event.is_set():
             return False
-        return await asyncio.to_thread(self._play_queue_blocking, sync_queue)
+        return await asyncio.to_thread(self._play_queue_blocking, sync_queue, on_chunk_progress)

@@ -46,7 +46,10 @@ class DesktopBridge:
         self.engine = engine
         self._clients: Set[WebSocket] = set()
         self._voice_pipeline: Optional[VoicePipeline] = None
+        self._warm_voice_pipeline: Optional[VoicePipeline] = None
         self._voice_task: Optional[asyncio.Task] = None
+        self._prewarm_task: Optional[asyncio.Task] = None
+        self._voice_lock = asyncio.Lock()
         self._active_chat_tasks: Dict[str, asyncio.Task] = {}
         self._assistant_state: str = "ready"
         self._voice_state: VoiceState = VoiceState.IDLE
@@ -110,6 +113,16 @@ class DesktopBridge:
                 },
             )
         )
+        await self.broadcast(
+            DesktopEnvelope(
+                event_type="timer_completed",
+                payload={
+                    "kind": kind_word,
+                    "label": label,
+                    "message": msg_text,
+                },
+            )
+        )
         if not is_temp:
             try:
                 await self.engine.conversations.append_message(
@@ -147,12 +160,28 @@ class DesktopBridge:
             self._read_aloud_player.stop()
             self._speaking_message_id = None
         if self._read_aloud_tts is not None:
+            cfg = self.engine.desktop_settings.get()
+            pid = profile.id.lower()
+            v_id = cfg.voice.friday_voice if pid == "friday" else cfg.voice.jarvis_voice
+            v_spd = cfg.voice.friday_speed if pid == "friday" else cfg.voice.jarvis_speed
+            v_vol = cfg.voice.friday_volume if pid == "friday" else cfg.voice.jarvis_volume
+            from jarvis.voice.tts import resolve_kokoro_lang, resolve_macos_fallback_voice
+
+            self._read_aloud_tts.voice_override = None
             self._read_aloud_tts.configure_voice(
-                profile.voice,
-                profile.language,
-                profile.speaking_speed,
+                v_id,
+                resolve_kokoro_lang(profile.language, v_id),
+                v_spd,
             )
-            self._read_aloud_tts.macos_fallback_voice = profile.macos_fallback_voice
+            self._read_aloud_tts.macos_fallback_voice = resolve_macos_fallback_voice(
+                v_id, profile.macos_fallback_voice
+            )
+            self._read_aloud_tts.set_output_volume(v_vol)
+        if self._voice_pipeline is not None:
+            try:
+                self._voice_pipeline._sync_personality_to_voice(profile)
+            except Exception:
+                pass
         self._reset_audio_telemetry()
         # Keep any active task tagged with latest personality without restarting/duplicating work
         if self._active_task_id and self._active_task_id in self.engine.agent._active_tasks:
@@ -236,12 +265,16 @@ class DesktopBridge:
         if matched is None and pending_list:
             matched = pending_list[-1]
         if matched is not None:
+            from jarvis.tools.security import redact_sensitive_args
+
             return {
                 "approval_id": matched.approval_id,
                 "task_id": task_id,
                 "tool_name": matched.tool_name,
                 "summary": matched.summary,
                 "session_id": matched.session_id,
+                "arguments": redact_sensitive_args(matched.arguments),
+                "risk_level": "CONFIRMATION_REQUIRED",
             }
         if task_id or approval_id:
             return {
@@ -294,10 +327,12 @@ class DesktopBridge:
             "task_progress": self._task_progress,
             "active_task_id": self._active_task_id,
             "active_conversation_id": self._active_session_id,
+            "active_conversation_temporary": self._active_conversation_temporary,
             "speaking_message_id": self._speaking_message_id,
             "pending_approval": self._pending_approval,
             "error": self._error_message,
             "personality_seq": self._personality_seq,
+            "desktop_settings": self.engine.desktop_settings.as_dict(),
         }
 
     def _schedule_broadcast(self, envelope: DesktopEnvelope) -> None:
@@ -509,7 +544,13 @@ class DesktopBridge:
         prev = self._voice_state
         self._voice_state = vstate
         self._mic_muted = vstate == VoiceState.MUTED
-        self._wake_word_active = vstate == VoiceState.STANDBY
+        hands_free = bool(getattr(self.engine.settings, "hands_free_mode", False))
+        self._wake_word_active = (vstate == VoiceState.STANDBY) or (
+            self.voice_active
+            and not hands_free
+            and not self._mic_muted
+            and vstate in (VoiceState.LISTENING, VoiceState.ACTIVATED, VoiceState.THINKING, VoiceState.SPEAKING, VoiceState.SWITCHING)
+        )
         if vstate in (VoiceState.LISTENING, VoiceState.ACTIVATED, VoiceState.SPEAKING, VoiceState.THINKING):
             self._cancel_completion_pulse()
         if vstate == VoiceState.ERROR:
@@ -568,6 +609,67 @@ class DesktopBridge:
 
             self._loop.call_soon_threadsafe(lambda: asyncio.create_task(_persist_voice_turn()))
 
+    def _on_voice_stream_chunk(self, message_id: str, speaker: str, chunk: str) -> None:
+        if not chunk:
+            return
+        cid = self._active_session_id or "desktop"
+        personality_id = self.engine.active_personality.id
+        self._schedule_broadcast(
+            DesktopEnvelope(
+                event_type="chat_chunk",
+                payload={
+                    "conversation_id": cid,
+                    "message_id": message_id,
+                    "content": chunk,
+                    "assistant_name": speaker,
+                    "personality_id": personality_id,
+                },
+            )
+        )
+
+    def _on_voice_stream_done(self, message_id: str, speaker: str, final_text: str, interrupted: bool) -> None:
+        cid = self._active_session_id or "desktop"
+        is_temp = cid in self._temporary_sessions or self._active_conversation_temporary
+        personality_id = self.engine.active_personality.id
+        self._schedule_broadcast(
+            DesktopEnvelope(
+                event_type="chat_done",
+                payload={
+                    "conversation_id": cid,
+                    "message_id": message_id,
+                    "content": final_text,
+                    "assistant_name": speaker,
+                    "personality_id": personality_id,
+                    "spoken": True,
+                    "interrupted": interrupted,
+                },
+            )
+        )
+        if not is_temp and final_text and self._loop is not None:
+            async def _persist_voice_stream() -> None:
+                try:
+                    await self.engine.conversations.append_message(
+                        conversation_id=cid,
+                        message_id=message_id,
+                        role="assistant",
+                        speaker=speaker,
+                        personality_id=personality_id,
+                        content=final_text,
+                        stopped=interrupted,
+                    )
+                    summary = await self.engine.conversations.get_conversation(cid)
+                    if summary is not None:
+                        await self.broadcast(
+                            DesktopEnvelope(
+                                event_type="conversation_updated",
+                                payload=summary["conversation"],
+                            )
+                        )
+                except Exception as exc:
+                    logger.debug("Voice streamed turn persistence skipped: %s", exc)
+
+            self._loop.call_soon_threadsafe(lambda: asyncio.create_task(_persist_voice_stream()))
+
     async def set_active_conversation(
         self,
         conversation_id: str,
@@ -589,8 +691,52 @@ class DesktopBridge:
                 await self.engine.sessions.hydrate_session(cid, turns)
                 await self.engine.conversations.update_preferences({"last_conversation_id": cid})
         await self.broadcast(
+            DesktopEnvelope(
+                event_type="conversation_selected",
+                payload={
+                    "conversation_id": cid,
+                    "temporary": self._active_conversation_temporary,
+                },
+            )
+        )
+        await self.broadcast(
             DesktopEnvelope(event_type="state_update", payload=self.snapshot_state())
         )
+
+    async def toggle_mic_state(self) -> Dict[str, Any]:
+        """Toggle mute when voice is active, or start voice standby if inactive."""
+        if self.voice_active:
+            return await self.set_muted(not self._mic_muted)
+        return await self.start_voice(session_id=self._active_session_id, hands_free=False)
+
+    async def switch_personality_synced(self, target_id: Optional[str] = None) -> Dict[str, Any]:
+        """Switch or cycle active personality across voice, engine, and all desktop windows."""
+        async with self._switch_lock:
+            enabled = self.engine.personalities.list_personalities(include_disabled=False)
+            current_id = self.engine.active_personality.id
+            if not target_id:
+                ids = [p.id for p in enabled]
+                if len(ids) >= 2 and current_id in ids:
+                    pid = ids[(ids.index(current_id) + 1) % len(ids)]
+                else:
+                    pid = current_id
+            else:
+                pid = target_id.strip().lower()
+
+            if pid == current_id:
+                return self.snapshot_state()
+
+            if self.voice_active and self._voice_pipeline is not None:
+                profile = await self._voice_pipeline.switch_personality(pid)
+                self._on_audio_level(0.0, 0.0, 0.0)
+                if self._voice_state in (VoiceState.SPEAKING, VoiceState.SWITCHING):
+                    self._voice_state = VoiceState.STANDBY
+            else:
+                profile = await self.engine.switch_personality(pid)
+
+            payload = {"switched_to": profile.id, **self.snapshot_state()}
+            await self.broadcast(DesktopEnvelope(event_type="state_update", payload=payload))
+            return payload
 
     async def stop_speaking_aloud(self) -> None:
         self._playback_gen += 1
@@ -619,33 +765,64 @@ class DesktopBridge:
             return
         await self.stop_speaking_aloud()
         profile = self.engine.active_personality
+        cfg = self.engine.desktop_settings.get()
+        pid = profile.id.lower()
+        target_voice = cfg.voice.friday_voice if pid == "friday" else cfg.voice.jarvis_voice
+        target_speed = cfg.voice.friday_speed if pid == "friday" else cfg.voice.jarvis_speed
+        target_volume = cfg.voice.friday_volume if pid == "friday" else cfg.voice.jarvis_volume
+        from jarvis.voice.tts import resolve_kokoro_lang, resolve_macos_fallback_voice
+
+        target_lang = resolve_kokoro_lang(profile.language, target_voice)
+        target_fb = resolve_macos_fallback_voice(target_voice, profile.macos_fallback_voice)
         if self._read_aloud_tts is None:
             s = self.engine.settings
             self._read_aloud_tts = VoiceSynthesizer(
                 kokoro_model_path=s.kokoro_model_path,
                 kokoro_voices_path=s.kokoro_voices_path,
-                voice=profile.voice,
-                language=profile.language,
-                speaking_speed=profile.speaking_speed,
-                voice_override=s.kokoro_voice_override,
-                macos_fallback_voice=profile.macos_fallback_voice,
+                voice=target_voice,
+                language=target_lang,
+                speaking_speed=target_speed,
+                voice_override=None,
+                macos_fallback_voice=target_fb,
+                tts_engine=cfg.voice.tts_engine,
+                performance_mode=cfg.voice.performance_mode,
+                expression_intensity=cfg.voice.expression_intensity,
+                natural_expressions=cfg.voice.natural_expressions,
+                auto_language_detection=cfg.voice.auto_language_detection,
+                qwen3_tts_model_path=s.qwen3_tts_model_path,
+                chatterbox_model_path=s.chatterbox_model_path,
+                tts_worker_python=s.tts_worker_python,
+                tts_idle_unload_seconds=s.tts_idle_unload_seconds,
+                tts_refs_dir=s.tts_refs_dir,
             )
+            self._read_aloud_tts.personality_id = pid
         else:
+            self._read_aloud_tts.voice_override = None
             self._read_aloud_tts.configure_voice(
-                profile.voice,
-                profile.language,
-                profile.speaking_speed,
+                target_voice,
+                target_lang,
+                target_speed,
+                personality_id=pid,
             )
-            self._read_aloud_tts.macos_fallback_voice = profile.macos_fallback_voice
+            self._read_aloud_tts.configure_speech_options(
+                tts_engine=cfg.voice.tts_engine,
+                performance_mode=cfg.voice.performance_mode,
+                expression_intensity=cfg.voice.expression_intensity,
+                natural_expressions=cfg.voice.natural_expressions,
+                auto_language_detection=cfg.voice.auto_language_detection,
+            )
+            self._read_aloud_tts.macos_fallback_voice = target_fb
+        self._read_aloud_tts.set_output_volume(target_volume)
 
         if self._read_aloud_player is None:
             self._read_aloud_player = InterruptibleAudioPlayer(
-                output_device=self.engine.settings.output_device,
+                output_device=cfg.voice.output_device or self.engine.settings.output_device,
                 on_playback_metrics=lambda f, d: self._on_audio_metrics(f, d),
                 profile_key=profile.id,
             )
         else:
             self._read_aloud_player.profile_key = profile.id
+            self._read_aloud_player.output_device = cfg.voice.output_device or self.engine.settings.output_device
             self._read_aloud_player.reset()
 
         self._speaking_message_id = message_id or "aloud"
@@ -715,76 +892,161 @@ class DesktopBridge:
         for ws in dead:
             self._clients.discard(ws)
 
-    async def start_voice(self, *, session_id: Optional[str] = None, hands_free: bool = False) -> Dict[str, Any]:
-        if self.voice_active:
-            if self._voice_pipeline is not None and self._mic_muted:
-                self._voice_pipeline.set_muted(False)
-                self._mic_muted = False
-            await self.broadcast(DesktopEnvelope(event_type="state_update", payload=self.snapshot_state()))
-            return self.snapshot_state()
+    def schedule_prewarm(self, delay_seconds: float = 0.8) -> None:
+        """Preload local STT/KWS/VAD models silently in the background (mic remains OFF)."""
+        if self._prewarm_task is not None and not self._prewarm_task.done():
+            return
 
-        self.engine.settings.hands_free_mode = hands_free
-        effective_sid = session_id or self._active_session_id or "desktop"
-        self._voice_pipeline = VoicePipeline(
-            engine=self.engine,
-            settings=self.engine.settings,
-            on_state_change=self._on_voice_state,
-            on_transcript=self._on_voice_transcript,
-            on_audio_level=self._on_audio_level,
-            on_audio_metrics=self._on_audio_metrics,
-            session_id_resolver=lambda: self._active_session_id or effective_sid,
-        )
-        self._mic_enabled = True
-        self._mic_muted = False
-        self._wake_word_active = not hands_free
-
-        async def _runner() -> None:
-            assert self._voice_pipeline is not None
+        async def _prewarm() -> None:
             try:
-                await self._voice_pipeline.run_wake_word_loop(session_id=effective_sid)
+                await asyncio.sleep(delay_seconds)
+                async with self._voice_lock:
+                    if self._warm_voice_pipeline is not None:
+                        vp = self._warm_voice_pipeline
+                    else:
+                        vp = VoicePipeline(
+                            engine=self.engine,
+                            settings=self.engine.settings,
+                            on_state_change=self._on_voice_state,
+                            on_transcript=self._on_voice_transcript,
+                            on_stream_chunk=self._on_voice_stream_chunk,
+                            on_stream_done=self._on_voice_stream_done,
+                            on_audio_level=self._on_audio_level,
+                            on_audio_metrics=self._on_audio_metrics,
+                            session_id_resolver=lambda: self._active_session_id or "desktop",
+                        )
+                        setattr(vp, "keep_warm_on_stop", True)
+                        self._warm_voice_pipeline = vp
+                # Load STT/VAD/KWS off the event loop without touching microphone permissions/stream
+                if not vp.stt.is_loaded or not vp.wake_detector.is_available:
+                    prev_cb = vp._on_state_change
+                    vp._on_state_change = None
+                    try:
+                        await vp.warmup(load_kws=True)
+                    finally:
+                        vp._on_state_change = prev_cb
             except asyncio.CancelledError:
                 pass
             except Exception as exc:
-                logger.warning("Managed voice pipeline stopped with error: %s", exc)
-                await self.broadcast(
-                    DesktopEnvelope(
-                        event_type="error",
-                        error=str(exc),
-                        payload={"source": "voice"},
-                    )
-                )
-            finally:
-                self._voice_state = VoiceState.IDLE
-                self._mic_enabled = False
-                self._mic_muted = False
-                self._wake_word_active = False
-                self._on_audio_level(0.0, 0.0, 0.0)
-                self._assistant_state = self._compute_visual_state()
-                await self.broadcast(DesktopEnvelope(event_type="state_update", payload=self.snapshot_state()))
+                logger.debug("Background voice prewarm skipped: %s", exc)
 
-        self._voice_task = asyncio.create_task(_runner(), name="desktop-voice-loop")
-        await self.broadcast(DesktopEnvelope(event_type="state_update", payload=self.snapshot_state()))
-        return self.snapshot_state()
+        self._prewarm_task = asyncio.create_task(_prewarm(), name="desktop-voice-prewarm")
+
+    async def start_voice(self, *, session_id: Optional[str] = None, hands_free: bool = False) -> Dict[str, Any]:
+        # Wait cleanly if initial startup prewarm is partway through so we never spawn duplicate pipelines
+        prewarm = self._prewarm_task
+        if prewarm is not None and not prewarm.done() and self._warm_voice_pipeline is not None:
+            try:
+                await asyncio.wait_for(asyncio.shield(prewarm), timeout=8.0)
+            except Exception:
+                pass
+
+        async with self._voice_lock:
+            if self.voice_active:
+                if self._voice_pipeline is not None and self._mic_muted:
+                    self._voice_pipeline.set_muted(False)
+                    self._mic_muted = False
+                await self.broadcast(DesktopEnvelope(event_type="state_update", payload=self.snapshot_state()))
+                return self.snapshot_state()
+
+            self.engine.settings.hands_free_mode = hands_free
+            effective_sid = session_id or self._active_session_id or "desktop"
+
+            if self._warm_voice_pipeline is not None:
+                vp = self._warm_voice_pipeline
+                vp.settings = self.engine.settings
+                vp._hands_free_mode = hands_free
+                vp._stop_requested = False
+                vp._muted = False
+                vp._on_state_change = self._on_voice_state
+                vp._on_stream_chunk = self._on_voice_stream_chunk
+                vp._on_stream_done = self._on_voice_stream_done
+                vp._session_id_resolver = lambda: self._active_session_id or effective_sid
+                vp._sync_personality_to_voice()
+                self._voice_pipeline = vp
+            else:
+                self._voice_pipeline = VoicePipeline(
+                    engine=self.engine,
+                    settings=self.engine.settings,
+                    on_state_change=self._on_voice_state,
+                    on_transcript=self._on_voice_transcript,
+                    on_stream_chunk=self._on_voice_stream_chunk,
+                    on_stream_done=self._on_voice_stream_done,
+                    on_audio_level=self._on_audio_level,
+                    on_audio_metrics=self._on_audio_metrics,
+                    session_id_resolver=lambda: self._active_session_id or effective_sid,
+                )
+                setattr(self._voice_pipeline, "keep_warm_on_stop", True)
+                self._warm_voice_pipeline = self._voice_pipeline
+
+            self.engine.capabilities.speech_output = self._voice_pipeline.tts
+            self._mic_enabled = True
+            self._mic_muted = False
+            is_warm = self._voice_pipeline.stt.is_loaded and (
+                hands_free or self._voice_pipeline.wake_detector.is_available
+            )
+            if is_warm:
+                self._voice_state = VoiceState.LISTENING if hands_free else VoiceState.STANDBY
+                self._wake_word_active = not hands_free
+            else:
+                self._wake_word_active = False
+
+            async def _runner() -> None:
+                assert self._voice_pipeline is not None
+                try:
+                    await self._voice_pipeline.run_wake_word_loop(session_id=effective_sid)
+                except asyncio.CancelledError:
+                    pass
+                except Exception as exc:
+                    logger.warning("Managed voice pipeline stopped with error: %s", exc)
+                    await self.broadcast(
+                        DesktopEnvelope(
+                            event_type="error",
+                            error=str(exc),
+                            payload={"source": "voice"},
+                        )
+                    )
+                finally:
+                    self._voice_state = VoiceState.IDLE
+                    self._mic_enabled = False
+                    self._mic_muted = False
+                    self._wake_word_active = False
+                    self._on_audio_level(0.0, 0.0, 0.0)
+                    self._assistant_state = self._compute_visual_state()
+                    await self.broadcast(DesktopEnvelope(event_type="state_update", payload=self.snapshot_state()))
+
+            self._voice_task = asyncio.create_task(_runner(), name="desktop-voice-loop")
+            await self.broadcast(DesktopEnvelope(event_type="state_update", payload=self.snapshot_state()))
+            return self.snapshot_state()
 
     async def stop_voice(self) -> Dict[str, Any]:
-        if self._voice_pipeline is not None:
-            self._voice_pipeline.request_stop()
-        if self._voice_task is not None and not self._voice_task.done():
-            self._voice_task.cancel()
-            try:
-                await self._voice_task
-            except asyncio.CancelledError:
-                pass
-        self._voice_task = None
-        self._voice_pipeline = None
-        self._voice_state = VoiceState.IDLE
-        self._mic_enabled = False
-        self._mic_muted = False
-        self._wake_word_active = False
-        self._on_audio_level(0.0, 0.0, 0.0)
-        self._assistant_state = self._compute_visual_state()
-        await self.broadcast(DesktopEnvelope(event_type="state_update", payload=self.snapshot_state()))
-        return self.snapshot_state()
+        async with self._voice_lock:
+            if self._voice_pipeline is not None:
+                self._voice_pipeline._on_state_change = None
+                self._voice_pipeline.request_stop()
+            if self._voice_task is not None and not self._voice_task.done():
+                self._voice_task.cancel()
+                try:
+                    await asyncio.wait_for(self._voice_task, timeout=4.0)
+                except (asyncio.CancelledError, asyncio.TimeoutError):
+                    pass
+            if self._voice_pipeline is not None:
+                try:
+                    await self._voice_pipeline.mic.stop()
+                except Exception:
+                    pass
+                if hasattr(self._voice_pipeline.tts, "cancel"):
+                    self._voice_pipeline.tts.cancel()
+            self._voice_task = None
+            self._voice_pipeline = None
+            self._voice_state = VoiceState.IDLE
+            self._mic_enabled = False
+            self._mic_muted = False
+            self._wake_word_active = False
+            self._on_audio_level(0.0, 0.0, 0.0)
+            self._assistant_state = self._compute_visual_state()
+            await self.broadcast(DesktopEnvelope(event_type="state_update", payload=self.snapshot_state()))
+            return self.snapshot_state()
 
     async def set_muted(self, muted: bool) -> Dict[str, Any]:
         self._mic_muted = muted
@@ -893,6 +1155,24 @@ class DesktopBridge:
             cid = str(payload.get("conversation_id") or payload.get("session_id") or "desktop").strip()
             is_temp = bool(payload.get("temporary", False))
             await self.set_active_conversation(cid, temporary=is_temp)
+            return
+
+        if ev_type == "draft_sync":
+            cid = str(payload.get("conversation_id") or self._active_session_id or "desktop").strip()
+            draft = str(payload.get("draft") or "")
+            for client in list(self._clients):
+                if client is ws:
+                    continue
+                try:
+                    await client.send_text(
+                        DesktopEnvelope(
+                            event_type="draft_sync",
+                            request_id=req_id,
+                            payload={"conversation_id": cid, "draft": draft},
+                        ).model_dump_json()
+                    )
+                except Exception:
+                    pass
             return
 
         if ev_type == "speak_message":
@@ -1152,25 +1432,43 @@ class DesktopBridge:
                                 )
                             )
 
-                    if not is_temp and not regenerate:
-                        await self.engine.conversations.append_message(
-                            conversation_id=session_id,
-                            message_id=user_message_id,
-                            role="user",
-                            speaker="You",
-                            personality_id=turn_personality_id,
-                            content=msg or f"Attached {len(att_metas)} file(s)",
-                            attachments=att_metas,
-                        )
-                        updated_conv = await self.engine.conversations.get_conversation(session_id)
-                        if updated_conv is not None:
-                            await self.broadcast(
-                                DesktopEnvelope(
-                                    event_type="conversation_updated",
-                                    request_id=req_id,
-                                    payload=updated_conv["conversation"],
-                                )
+                    if not regenerate:
+                        user_display = msg or f"Attached {len(att_metas)} file(s)"
+                        if not is_temp:
+                            await self.engine.conversations.append_message(
+                                conversation_id=session_id,
+                                message_id=user_message_id,
+                                role="user",
+                                speaker="You",
+                                personality_id=turn_personality_id,
+                                content=user_display,
+                                attachments=att_metas,
                             )
+                            updated_conv = await self.engine.conversations.get_conversation(session_id)
+                            if updated_conv is not None:
+                                await self.broadcast(
+                                    DesktopEnvelope(
+                                        event_type="conversation_updated",
+                                        request_id=req_id,
+                                        payload=updated_conv["conversation"],
+                                    )
+                                )
+                        await self.broadcast(
+                            DesktopEnvelope(
+                                event_type="conversation_message_added",
+                                request_id=req_id,
+                                payload={
+                                    "conversation_id": session_id,
+                                    "message_id": user_message_id,
+                                    "role": "user",
+                                    "speaker": "You",
+                                    "personality_id": turn_personality_id,
+                                    "content": user_display,
+                                    "attachments": att_metas,
+                                    "temporary": is_temp,
+                                },
+                            )
+                        )
 
                     def _on_direct_tool_status(status_msg: str) -> None:
                         if req_id in self._cancelled_request_ids:
@@ -1357,7 +1655,25 @@ class DesktopBridge:
                 t.cancel()
         self._active_chat_tasks.clear()
         self.engine.attachments.cleanup_all_temporary()
+        if self._prewarm_task is not None and not self._prewarm_task.done():
+            self._prewarm_task.cancel()
         await self.stop_voice()
+        if self._warm_voice_pipeline is not None:
+            try:
+                self._warm_voice_pipeline.wake_detector.close()
+            except Exception:
+                pass
+            if hasattr(self._warm_voice_pipeline.tts, "shutdown"):
+                try:
+                    self._warm_voice_pipeline.tts.shutdown()
+                except Exception:
+                    pass
+            self._warm_voice_pipeline = None
+        if self._read_aloud_tts is not None and hasattr(self._read_aloud_tts, "shutdown"):
+            try:
+                self._read_aloud_tts.shutdown()
+            except Exception:
+                pass
         for ws in list(self._clients):
             try:
                 await ws.close()

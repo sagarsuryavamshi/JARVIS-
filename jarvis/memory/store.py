@@ -27,6 +27,70 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+UI_MEMORY_CATEGORIES = (
+    "personal_info",
+    "preferences",
+    "education",
+    "projects",
+    "programming_preferences",
+    "important_dates",
+    "relationships",
+    "custom_instructions",
+    "general",
+)
+
+
+def infer_ui_category(
+    category: MemoryCategory,
+    content: str,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Non-destructively map existing stored memories to dashboard categories."""
+    meta = metadata or {}
+    explicit = str(meta.get("ui_category") or "").strip().lower()
+    if explicit in UI_MEMORY_CATEGORIES:
+        return explicit
+
+    low = content.lower()
+    if category == MemoryCategory.PROCEDURAL or any(
+        k in low for k in ("always ", "never ", "when i ask", "respond in", "custom instruction", "format my")
+    ):
+        return "custom_instructions"
+    if any(
+        k in low
+        for k in (
+            "python",
+            "typescript",
+            "javascript",
+            "rust",
+            "react",
+            "tauri",
+            "git",
+            "coding style",
+            "programming",
+            "framework",
+            "fastapi",
+            "sql",
+        )
+    ):
+        return "programming_preferences"
+    if category == MemoryCategory.PROJECT or any(
+        k in low for k in ("project", "developing", "building", "repo", "fleetcargex", "jarvis")
+    ):
+        return "projects"
+    if any(k in low for k in ("birthday", "anniversary", "deadline", "exam date", "born on", "important date")):
+        return "important_dates"
+    if any(k in low for k in ("university", "college", "degree", "semester", "course", "studying", "school", "gpa")):
+        return "education"
+    if any(k in low for k in ("wife", "husband", "partner", "brother", "sister", "mother", "father", "friend", "teammate", "colleague")):
+        return "relationships"
+    if any(k in low for k in ("prefer", "preference", "favorite", "favourite", "concise", "dark mode", "like ", "dislike")):
+        return "preferences"
+    if category == MemoryCategory.PERSONAL or any(k in low for k in ("my name is", "i live in", "i am from", "my age", "call me")):
+        return "personal_info"
+    return "general"
+
+
 def _parse_iso_age_days(iso_ts: str) -> float:
     try:
         dt = datetime.fromisoformat(iso_ts)
@@ -413,25 +477,75 @@ class SQLiteMemoryStore:
                 return [self._row_to_entry(r) for r in rows]
 
     async def update_memory(self, memory_id: str, new_content: str) -> Optional[MemoryEntry]:
-        ok, reason = validate_memory_candidate(new_content, trusted=True)
-        if not ok:
-            raise ValueError(reason)
-        cleaned = " ".join(new_content.strip().split())
-        vec = await self.embedder.embed(cleaned)
+        return await self.update_memory_entry(memory_id, content=new_content)
+
+    async def update_memory_entry(
+        self,
+        memory_id: str,
+        *,
+        content: Optional[str] = None,
+        category: Optional[MemoryCategory] = None,
+        ui_category: Optional[str] = None,
+        pinned: Optional[bool] = None,
+    ) -> Optional[MemoryEntry]:
+        cleaned: Optional[str] = None
+        vec: Optional[np.ndarray] = None
+        if content is not None:
+            ok, reason = validate_memory_candidate(content, trusted=True)
+            if not ok:
+                raise ValueError(reason)
+            cleaned = " ".join(content.strip().split())
+            vec = await self.embedder.embed(cleaned)
+
         now = _now_iso()
         async with self._lock:
             with self._connect() as conn:
                 row = conn.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
                 if row is None:
                     return None
-                conn.execute(
-                    "UPDATE memories SET content = ?, updated_at = ?, is_confirmed = 1 WHERE id = ?",
-                    (cleaned, now, memory_id),
+
+                try:
+                    meta = json.loads(row["metadata_json"] or "{}")
+                    if not isinstance(meta, dict):
+                        meta = {}
+                except Exception:
+                    meta = {}
+
+                if ui_category is not None:
+                    norm_ui = ui_category.strip().lower()
+                    if norm_ui in UI_MEMORY_CATEGORIES:
+                        meta["ui_category"] = norm_ui
+                if pinned is not None:
+                    meta["pinned"] = bool(pinned)
+
+                next_content = cleaned if cleaned is not None else row["content"]
+                next_category = category.value if category is not None else row["category"]
+                next_importance = (
+                    max(float(row["importance"]), 0.92)
+                    if pinned is True
+                    else (min(float(row["importance"]), 0.75) if pinned is False else float(row["importance"]))
                 )
+
                 conn.execute(
-                    "UPDATE memory_embeddings SET model = ?, dim = ?, vector = ? WHERE memory_id = ?",
-                    (self.embedder.backend_name, int(vec.size), vec.tobytes(), memory_id),
+                    """
+                    UPDATE memories
+                    SET content = ?, category = ?, importance = ?, metadata_json = ?, updated_at = ?, is_confirmed = 1
+                    WHERE id = ?
+                    """,
+                    (
+                        next_content,
+                        next_category,
+                        next_importance,
+                        json.dumps(meta, ensure_ascii=False),
+                        now,
+                        memory_id,
+                    ),
                 )
+                if vec is not None:
+                    conn.execute(
+                        "UPDATE memory_embeddings SET model = ?, dim = ?, vector = ? WHERE memory_id = ?",
+                        (self.embedder.backend_name, int(vec.size), vec.tobytes(), memory_id),
+                    )
                 updated = conn.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
                 return self._row_to_entry(updated)
 
@@ -440,6 +554,97 @@ class SQLiteMemoryStore:
             with self._connect() as conn:
                 cur = conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
                 return cur.rowcount > 0
+
+    async def delete_memories(self, memory_ids: List[str]) -> int:
+        ids = [str(mid).strip() for mid in memory_ids if str(mid).strip()]
+        if not ids:
+            return 0
+        async with self._lock:
+            with self._connect() as conn:
+                placeholders = ",".join("?" for _ in ids)
+                cur = conn.execute(f"DELETE FROM memories WHERE id IN ({placeholders})", ids)
+                return cur.rowcount
+
+    async def clear_by_ui_category(self, ui_category: str) -> int:
+        target = ui_category.strip().lower()
+        entries = await self.list_memories(limit=2000)
+        to_delete = [
+            m.id
+            for m in entries
+            if infer_ui_category(m.category, m.content, m.metadata) == target
+        ]
+        return await self.delete_memories(to_delete)
+
+    async def clear_all_memories_only(self) -> int:
+        """Delete permanent memories & embeddings while preserving conversations, projects, and task records."""
+        async with self._lock:
+            with self._connect() as conn:
+                cnt = conn.execute("DELETE FROM memories").rowcount
+                return cnt
+
+    async def export_memories_payload(self) -> Dict[str, Any]:
+        entries = await self.list_memories(include_superseded=False, limit=2000)
+        return {
+            "version": 1,
+            "exported_at": _now_iso(),
+            "enabled": self._enabled,
+            "memories": [
+                {
+                    "id": m.id,
+                    "content": m.content,
+                    "category": m.category.value,
+                    "ui_category": infer_ui_category(m.category, m.content, m.metadata),
+                    "pinned": bool(m.metadata.get("pinned", False)),
+                    "source_type": m.source_type,
+                    "source_ref": m.source_ref,
+                    "personality_id": m.personality_id,
+                    "confidence": m.confidence,
+                    "importance": m.importance,
+                    "created_at": m.created_at,
+                    "updated_at": m.updated_at,
+                }
+                for m in entries
+            ],
+        }
+
+    async def import_memories_payload(self, items: List[Dict[str, Any]]) -> Dict[str, Any]:
+        imported = 0
+        skipped = 0
+        errors: List[str] = []
+        for idx, raw in enumerate(items[:500]):
+            if not isinstance(raw, dict):
+                skipped += 1
+                continue
+            content = str(raw.get("content") or "").strip()
+            if not content:
+                skipped += 1
+                continue
+            raw_cat = str(raw.get("category") or "personal").strip().lower()
+            try:
+                cat = MemoryCategory(raw_cat)
+            except ValueError:
+                cat = MemoryCategory.SEMANTIC
+            ui_cat = str(raw.get("ui_category") or "").strip().lower()
+            meta: Dict[str, Any] = {}
+            if ui_cat in UI_MEMORY_CATEGORIES:
+                meta["ui_category"] = ui_cat
+            if raw.get("pinned"):
+                meta["pinned"] = True
+            entry, msg = await self.remember(
+                content,
+                category=cat,
+                source_type="dashboard_import",
+                personality_id=str(raw.get("personality_id") or "jarvis"),
+                trusted=True,
+                metadata=meta,
+            )
+            if entry is not None:
+                imported += 1
+            else:
+                skipped += 1
+                if len(errors) < 5:
+                    errors.append(f"Item {idx + 1}: {msg}")
+        return {"imported": imported, "skipped": skipped, "errors": errors}
 
     async def forget_topic(self, topic: str) -> int:
         """Delete all memories & summaries matching a topic (semantic + keyword)."""

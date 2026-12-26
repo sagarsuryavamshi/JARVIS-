@@ -87,12 +87,14 @@ class OllamaClient:
         timeout_seconds: float = 120.0,
         keep_alive: str = "10m",
         default_think: bool = False,
+        response_timings: bool = False,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout_seconds = timeout_seconds
         self.keep_alive = keep_alive
         self.default_think = default_think
+        self.response_timings = response_timings
         self._client: Optional[httpx.AsyncClient] = None
 
     async def _get_client(self) -> httpx.AsyncClient:
@@ -168,6 +170,18 @@ class OllamaClient:
         if ":" not in target and f"{target}:latest" in available:
             return True
         return False
+
+    def _log_timings(self, data: Dict[str, Any], think: bool) -> None:
+        if not self.response_timings:
+            return
+        # Ollama reports durations in nanoseconds. Never log prompts or generated text.
+        def ms(key: str) -> Optional[float]:
+            value = data.get(key)
+            return round(value / 1_000_000, 1) if isinstance(value, (int, float)) else None
+
+        logger.info("ollama think=%s load_ms=%s prompt_ms=%s generate_ms=%s total_ms=%s",
+                    think, ms("load_duration"), ms("prompt_eval_duration"),
+                    ms("eval_duration"), ms("total_duration"))
 
     def _build_chat_payload(
         self,
@@ -263,6 +277,7 @@ class OllamaClient:
         content = msg_obj.get("content", "")
         tool_calls = self._parse_tool_calls(msg_obj)
         total_ns = data.get("total_duration")
+        self._log_timings(data, payload["think"])
         return OllamaChatResult(
             content=content,
             model=data.get("model", target_model),
@@ -336,6 +351,8 @@ class OllamaClient:
                     done = bool(data.get("done", False))
                     total_ns = data.get("total_duration")
 
+                    if done:
+                        self._log_timings(data, payload["think"])
                     if content or tool_calls or done:
                         yield OllamaStreamChunk(
                             content=content,
