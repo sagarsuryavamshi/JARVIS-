@@ -845,6 +845,7 @@ class VoicePipeline:
         local_greeting = False
         full_visible_reply: list[str] = []
         spoken_displayed: list[str] = []
+        turn_sources: list[dict] = []
         first_audio_ready = asyncio.Event()
         interrupted = False
 
@@ -881,6 +882,7 @@ class VoicePipeline:
                     user_message=transcript,
                     session_id=session_id,
                     on_tool_status=lambda msg: self._set_state(VoiceState.THINKING, msg),
+                    modality="voice",
                 ):
                     if self._stop_requested or self._turn_interrupted or self.player._stop_event.is_set():
                         break
@@ -904,6 +906,9 @@ class VoicePipeline:
                         rem = sentence_chunker.flush()
                         if rem:
                             await sentence_queue.put(rem)
+                        ev_sources = getattr(event, "sources", None)
+                        if ev_sources:
+                            turn_sources.extend(ev_sources)
             finally:
                 await sentence_queue.put(None)
 
@@ -1040,7 +1045,16 @@ class VoicePipeline:
             if self._on_stream_done is not None:
                 final_out = spoken_text if interrupted else (reply_text or spoken_text)
                 if final_out:
-                    self._on_stream_done(turn_msg_id, active_name, final_out, bool(interrupted))
+                    try:
+                        self._on_stream_done(
+                            turn_msg_id,
+                            active_name,
+                            final_out,
+                            bool(interrupted),
+                            turn_sources,
+                        )
+                    except TypeError:
+                        self._on_stream_done(turn_msg_id, active_name, final_out, bool(interrupted))
             elif reply_text:
                 self._emit_transcript(active_name, reply_text)
 

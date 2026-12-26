@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 logger = logging.getLogger("jarvis.preferences")
 
@@ -50,6 +50,9 @@ class GeneralSettings(BaseModel):
     close_behavior: Literal["minimize_to_tray", "quit"] = "quit"
     opening_animation: bool = True
     startup_greeting: bool = True
+    personal_chrome_youtube: bool = True
+    download_directories: List[str] = Field(default_factory=list)
+    max_download_mb: int = Field(default=50, ge=5, le=200)
     display_name: str = Field(default="", max_length=64)
 
 
@@ -262,6 +265,50 @@ class NotificationsSettings(BaseModel):
     timer_completed: bool = True
 
 
+class BrowserIntelligenceSettings(BaseModel):
+    preferred_browser_source: Literal["auto", "personal_chrome", "managed"] = "auto"
+    managed_browser_enabled: bool = True
+    http_only_webpage_reading: bool = False
+    idle_browser_cleanup_seconds: int = Field(default=300, ge=60, le=3600)
+    allow_personal_chrome_tabs: bool = False
+    allow_personal_chrome_reading: bool = False
+    allow_multi_tab_comparison: bool = True
+    max_comparison_tabs: int = Field(default=4, ge=2, le=4)
+    allow_browser_screen_analysis: bool = False
+    blocked_domains: List[str] = Field(default_factory=list)
+    web_search_enabled: bool = True
+    preferred_search_provider: Literal["auto", "duckduckgo_lite", "duckduckgo_html", "bing_rss", "bing_news_rss", "wikipedia", "playwright_ddg"] = "auto"
+    search_cache_enabled: bool = True
+    default_research_mode: Literal["quick", "standard", "detailed"] = "standard"
+    research_max_sources: int = Field(default=5, ge=2, le=5)
+    research_reports_dir: str = Field(default="", max_length=500)
+    downloads_enabled: bool = True
+    default_download_dir: str = Field(default="", max_length=500)
+    allowed_download_formats: List[str] = Field(
+        default_factory=lambda: [".pdf", ".docx", ".pptx", ".xlsx", ".csv", ".txt", ".md", ".json", ".png", ".jpg", ".webp"]
+    )
+    confirm_before_download: bool = False
+    diagnostics_enabled: bool = True
+    diagnostics_retention_days: int = Field(default=14, ge=1, le=90)
+
+    @field_validator("allowed_download_formats", mode="before")
+    @classmethod
+    def _sanitize_download_formats(cls, v: Any) -> List[str]:
+        from jarvis.tools.browser_policy import SAFE_DOWNLOAD_EXTENSION_ALLOWLIST
+
+        allow = set(SAFE_DOWNLOAD_EXTENSION_ALLOWLIST)
+        if not isinstance(v, list):
+            return [".pdf", ".docx", ".pptx", ".xlsx", ".csv", ".txt", ".md", ".json", ".png", ".jpg", ".webp"]
+        out: List[str] = []
+        for item in v:
+            ext = str(item).strip().lower()
+            if not ext.startswith("."):
+                ext = f".{ext}"
+            if ext in allow and ext not in out:
+                out.append(ext)
+        return out or [".pdf", ".docx", ".txt"]
+
+
 class DeveloperSettings(BaseModel):
     debug_mode: bool = False
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
@@ -278,6 +325,7 @@ class AppSettings(BaseModel):
     floating: FloatingAssistantSettings = Field(default_factory=FloatingAssistantSettings)
     chat: ChatSettings = Field(default_factory=ChatSettings)
     privacy: PrivacySecuritySettings = Field(default_factory=PrivacySecuritySettings)
+    browser: BrowserIntelligenceSettings = Field(default_factory=BrowserIntelligenceSettings)
     vision: VisionSettings = Field(default_factory=VisionSettings)
     shortcuts: ShortcutsSettings = Field(default_factory=ShortcutsSettings)
     performance: PerformanceSettings = Field(default_factory=PerformanceSettings)
@@ -295,6 +343,7 @@ CATEGORY_FIELDS = (
     "floating",
     "chat",
     "privacy",
+    "browser",
     "vision",
     "shortcuts",
     "performance",

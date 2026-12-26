@@ -13,6 +13,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import type { ChatMessage } from "../types/assistant";
+import { SearchSourcesList } from "./SearchSourcesList";
 
 const MarkdownRenderer = lazy(() =>
   import("./MarkdownRenderer").then((m) => ({ default: m.MarkdownRenderer }))
@@ -237,6 +238,10 @@ export const MessageBubble = memo(function MessageBubble({
           <div className="mt-1.5 text-[10.5px] text-neutral-500">
             Used: {message.toolsUsed.join(", ")}
           </div>
+        )}
+
+        {!message.streaming && message.sources && message.sources.length > 0 && (
+          <SearchSourcesList sources={message.sources} />
         )}
       </div>
 

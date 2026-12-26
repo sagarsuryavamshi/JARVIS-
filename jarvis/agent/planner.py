@@ -39,6 +39,25 @@ _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
 def should_use_agent(message: str) -> bool:
     """Route multi-step objectives to the autonomous agent and keep simple turns on the fast path."""
     low = f" {' '.join(message.lower().split())} "
+    # Single-target search result / webpage / downloaded document / multi-tab / Phase 10.8 research commands
+    if re.search(
+        r"\b(?:research|investigate|revision\s+notes|detailed\s+report|internships?)\b",
+        low,
+    ) and not any(k in low for k in ("terminal", "vscode", "codebase", "move to", "trash")):
+        return False
+    if re.search(
+        r"\b(?:result|link|page|webpage|website|article|articles|documentation|tab|tabs|pdf|pdfs|document|documents|file|files|paper|papers|presentation|laptop|laptops|library|libraries|models?|technologies)\b",
+        low,
+    ) and re.search(r"\b(?:read|summarize|summarise|explain|open|download|compare|find|list|show|which|better|difference|differences|save)\b", low) and not any(
+        k in low for k in ("terminal", "vscode", "codebase", "folder", "move to", "trash")
+    ):
+        return False
+    # Single-site open-and-search/play commands belong to fast Phase 10.4 / Personal Chrome YouTube
+    if re.search(r"\b(?:search|kholo|find|play|watch|chalao|lagao)\b", low) and re.search(
+        r"\b(?:youtube|github|amazon|wikipedia|google|duckduckgo|stackoverflow|reddit)\b",
+        low,
+    ) and not any(k in low for k in ("file", "folder", "terminal", "vscode", "email", "save to")):
+        return False
     if any(marker in low for marker in _MULTI_STEP_MARKERS):
         return True
     if " and " in low or "," in low:

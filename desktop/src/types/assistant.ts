@@ -124,6 +124,47 @@ export interface DesktopPreferences {
   show_timestamps: boolean;
 }
 
+export interface SearchSourceItem {
+  index?: number;
+  kind?: "search" | "webpage" | "document";
+  title: string;
+  url: string;
+  canonical_url?: string;
+  domain: string;
+  site_name: string;
+  favicon_url?: string | null;
+  author?: string | null;
+  published_at?: string | null;
+  reading_status?: "complete" | "partial" | "restricted" | "failed" | "ocr" | "downloaded";
+  status_reason?: string | null;
+  section_heading?: string | null;
+  extraction_method?: string;
+  word_count?: number;
+  file_name?: string;
+  file_path?: string;
+  file_ext?: string;
+  file_size_bytes?: number;
+  page_count?: number | null;
+  used_ocr?: boolean;
+  provider?: string;
+  retrieved_at?: string;
+  browser_source?: "personal_chrome" | "managed_playwright" | "web";
+  tab_number?: number;
+  snippet?: string;
+}
+
+export interface BrowserTabItem {
+  tab_index: number;
+  title: string;
+  url: string;
+  domain: string;
+  active: boolean;
+  browser_type: "personal_chrome" | "managed_playwright";
+  sensitive_blocked?: boolean;
+  sensitive_reason?: string | null;
+  likely_authenticated?: boolean;
+}
+
 export interface ChatMessage {
   id: string;
   conversationId?: string;
@@ -135,6 +176,7 @@ export interface ChatMessage {
   streaming?: boolean;
   toolsUsed?: string[];
   attachments?: AttachmentMeta[];
+  sources?: SearchSourceItem[];
   latencyMs?: number;
   error?: string | null;
   stopped?: boolean;
@@ -309,6 +351,7 @@ export type SettingsCategoryId =
   | "floating"
   | "chat"
   | "privacy"
+  | "browser"
   | "vision"
   | "shortcuts"
   | "performance"
@@ -381,6 +424,9 @@ export interface FullAppSettings {
     close_behavior: "minimize_to_tray" | "quit";
     opening_animation: boolean;
     startup_greeting: boolean;
+    personal_chrome_youtube?: boolean;
+    download_directories?: string[];
+    max_download_mb?: number;
     display_name?: string;
   };
   appearance: {
@@ -469,6 +515,30 @@ export interface FullAppSettings {
     task_retention_days: number;
     autonomy_mode: "assisted" | "intelligent" | "autonomous";
   };
+  browser?: {
+    preferred_browser_source: "auto" | "personal_chrome" | "managed";
+    managed_browser_enabled?: boolean;
+    http_only_webpage_reading?: boolean;
+    idle_browser_cleanup_seconds?: number;
+    allow_personal_chrome_tabs: boolean;
+    allow_personal_chrome_reading: boolean;
+    allow_multi_tab_comparison: boolean;
+    max_comparison_tabs: number;
+    allow_browser_screen_analysis?: boolean;
+    blocked_domains: string[];
+    web_search_enabled?: boolean;
+    preferred_search_provider?: "auto" | "duckduckgo_lite" | "duckduckgo_html" | "bing_rss" | "bing_news_rss" | "wikipedia" | "playwright_ddg";
+    search_cache_enabled?: boolean;
+    default_research_mode?: "quick" | "standard" | "detailed";
+    research_max_sources?: number;
+    research_reports_dir?: string;
+    downloads_enabled?: boolean;
+    default_download_dir?: string;
+    allowed_download_formats?: string[];
+    confirm_before_download?: boolean;
+    diagnostics_enabled?: boolean;
+    diagnostics_retention_days?: number;
+  };
   vision: {
     default_camera: number;
     camera_resolution: "480p" | "720p" | "1080p";
@@ -530,6 +600,7 @@ export interface SettingsRuntimeInfo {
     configured_model: string;
     available_models: string[];
   };
+  services?: Record<string, { label: string; available: boolean; detail: string }>;
   voices: Array<{ id: string; label: string; lang: string }>;
   tts_engines?: Record<string, { label: string; available: boolean; role: string }>;
   input_devices: Array<{ index: number; name: string }>;

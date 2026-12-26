@@ -143,9 +143,14 @@ export function SliderControl({
   );
 }
 
-export function SettingCard({ children, className = "" }: { children: ReactNode; className?: string }) {
+export function SettingCard({ children, className = "", title }: { children: ReactNode; className?: string; title?: string }) {
   return (
     <div className={`rounded-2xl bg-neutral-900/60 border border-neutral-800/80 px-4 py-1.5 divide-y divide-white/8 ${className}`}>
+      {title && (
+        <div className="py-2 text-[10.5px] font-semibold uppercase tracking-wider text-neutral-400">
+          {title}
+        </div>
+      )}
       {children}
     </div>
   );

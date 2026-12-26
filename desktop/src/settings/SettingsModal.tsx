@@ -12,6 +12,7 @@ import {
   Download,
   Eye,
   Gauge,
+  Globe,
   Info,
   Keyboard,
   MessageSquare,
@@ -88,6 +89,7 @@ const NAV_ITEMS: Array<{
   { id: "floating", label: "Floating Assistant", icon: AppWindow, keywords: "float orb opacity snap bubbles capture fullscreen" },
   { id: "chat", label: "Chat & History", icon: MessageSquare, keywords: "font spacing width timestamps scroll markdown code enter" },
   { id: "privacy", label: "Privacy & Security", icon: Shield, keywords: "memory autonomy permissions camera mic screen retention" },
+  { id: "browser", label: "Browser & Privacy", icon: Globe, keywords: "chrome tabs comparison research search download playwright domain block privacy automation diagnostics" },
   { id: "vision", label: "Camera & Vision", icon: Camera, keywords: "camera resolution mirror ocr screenshot" },
   { id: "shortcuts", label: "Shortcuts", icon: Keyboard, keywords: "hotkey keybind shortcut keyboard" },
   { id: "performance", label: "Performance", icon: Gauge, keywords: "fps quality battery metal gpu particles" },
@@ -524,6 +526,51 @@ export default function SettingsModal() {
                         <ToggleSwitch
                           checked={currentDraft.general.remember_last_personality}
                           onChange={(v) => void patchCategory("general", { remember_last_personality: v })}
+                        />
+                      </SettingRow>
+                      <SettingRow
+                        label="Personal Chrome for YouTube"
+                        description="Open and control YouTube videos (search, play/pause, next, scroll) in your signed-in Google Chrome instead of the isolated browser."
+                      >
+                        <ToggleSwitch
+                          checked={currentDraft.general.personal_chrome_youtube ?? true}
+                          onChange={(v) => void patchCategory("general", { personal_chrome_youtube: v })}
+                        />
+                      </SettingRow>
+                      <SettingRow
+                        label="Max Download Size (MB)"
+                        description="Safety limit for direct document downloads (default 50 MB)."
+                      >
+                        <input
+                          type="number"
+                          min={5}
+                          max={200}
+                          value={currentDraft.general.max_download_mb ?? 50}
+                          onChange={(e) =>
+                            void patchCategory("general", {
+                              max_download_mb: Math.max(5, Math.min(200, Number(e.target.value) || 50)),
+                            })
+                          }
+                          className="w-20 rounded-xl bg-black/40 border border-white/10 px-2.5 py-1 text-xs text-white text-right"
+                        />
+                      </SettingRow>
+                      <SettingRow
+                        label="Extra Download Folders"
+                        description="Comma-separated paths scanned on demand alongside ~/Downloads."
+                      >
+                        <input
+                          type="text"
+                          value={(currentDraft.general.download_directories ?? []).join(", ")}
+                          placeholder="~/Documents/CourseDownloads"
+                          onChange={(e) =>
+                            void patchCategory("general", {
+                              download_directories: e.target.value
+                                .split(",")
+                                .map((s) => s.trim())
+                                .filter(Boolean),
+                            })
+                          }
+                          className="w-48 rounded-xl bg-black/40 border border-white/10 px-2.5 py-1 text-xs text-white placeholder-neutral-500"
                         />
                       </SettingRow>
                       <SettingRow label="Restore Previous Conversation" description="Reopen your most recent conversation on startup.">
@@ -1387,6 +1434,361 @@ export default function SettingsModal() {
                         </button>
                       ))}
                     </div>
+                  </div>
+                )}
+
+                {section === "browser" && (
+                  <div className="space-y-4">
+                    <SectionHeader
+                      title="Browser & Privacy"
+                      description="Unified controls for Personal Chrome, Managed Browser, Web Search, Research, Downloads, Privacy & Service Health."
+                      onResetCategory={() => void handleResetCategory("browser")}
+                    />
+
+                    {/* A. General Browser Settings */}
+                    <SettingCard title="General Browser Settings">
+                      <SettingRow
+                        label="Preferred Browser Source"
+                        description="Default browser when commands do not explicitly name Chrome or Managed Browser."
+                      >
+                        <select
+                          value={currentDraft.browser?.preferred_browser_source ?? "auto"}
+                          onChange={(e) =>
+                            void patchCategory("browser", { preferred_browser_source: e.target.value })
+                          }
+                          className="rounded-xl bg-black/40 border border-white/10 px-2.5 py-1.5 text-xs text-white"
+                        >
+                          <option value="auto">Automatic (Active / Permitted)</option>
+                          <option value="personal_chrome">Personal Google Chrome</option>
+                          <option value="managed">Managed Playwright Browser</option>
+                        </select>
+                      </SettingRow>
+                      <SettingRow
+                        label="Enable Managed Playwright Browser"
+                        description="Isolated browser with camera, mic, geolocation, notifications & popups denied by default."
+                      >
+                        <ToggleSwitch
+                          checked={currentDraft.browser?.managed_browser_enabled ?? true}
+                          onChange={(v) => void patchCategory("browser", { managed_browser_enabled: v })}
+                        />
+                      </SettingRow>
+                      <SettingRow
+                        label="HTTP-Only Webpage Reading"
+                        description="Skip headless Playwright hydration fallback when extracting public webpages."
+                      >
+                        <ToggleSwitch
+                          checked={currentDraft.browser?.http_only_webpage_reading ?? false}
+                          onChange={(v) => void patchCategory("browser", { http_only_webpage_reading: v })}
+                        />
+                      </SettingRow>
+                      <SettingRow
+                        label="Personal Chrome for YouTube"
+                        description="Independently control YouTube search & playback in your signed-in Google Chrome."
+                      >
+                        <ToggleSwitch
+                          checked={currentDraft.general.personal_chrome_youtube ?? true}
+                          onChange={(v) => void patchCategory("general", { personal_chrome_youtube: v })}
+                        />
+                      </SettingRow>
+                      <SettingRow
+                        label="Allow Selected Multi-Tab Comparisons"
+                        description="Compare 2–4 explicitly selected tabs side by side in Markdown."
+                      >
+                        <ToggleSwitch
+                          checked={currentDraft.browser?.allow_multi_tab_comparison ?? true}
+                          onChange={(v) => void patchCategory("browser", { allow_multi_tab_comparison: v })}
+                        />
+                      </SettingRow>
+                      <SettingRow label="Maximum Comparison Tabs (2–4)">
+                        <select
+                          value={currentDraft.browser?.max_comparison_tabs ?? 4}
+                          onChange={(e) =>
+                            void patchCategory("browser", { max_comparison_tabs: Number(e.target.value) || 4 })
+                          }
+                          className="rounded-xl bg-black/40 border border-white/10 px-2.5 py-1.5 text-xs text-white"
+                        >
+                          <option value={2}>2 Tabs</option>
+                          <option value={3}>3 Tabs</option>
+                          <option value={4}>4 Tabs (Max)</option>
+                        </select>
+                      </SettingRow>
+                      <SettingRow
+                        label="Idle Browser Release Timeout"
+                        description="Release idle JARVIS-owned Playwright instances to preserve 16 GB RAM."
+                      >
+                        <select
+                          value={currentDraft.browser?.idle_browser_cleanup_seconds ?? 300}
+                          onChange={(e) =>
+                            void patchCategory("browser", { idle_browser_cleanup_seconds: Number(e.target.value) || 300 })
+                          }
+                          className="rounded-xl bg-black/40 border border-white/10 px-2.5 py-1.5 text-xs text-white"
+                        >
+                          <option value={120}>2 Minutes</option>
+                          <option value={300}>5 Minutes</option>
+                          <option value={900}>15 Minutes</option>
+                          <option value={1800}>30 Minutes</option>
+                        </select>
+                      </SettingRow>
+                    </SettingCard>
+
+                    {/* B. Web Search & Research */}
+                    <SettingCard title="Web Search & Research">
+                      <SettingRow
+                        label="Enable Live Web Search"
+                        description="Allow search queries and automated multi-step web research."
+                      >
+                        <ToggleSwitch
+                          checked={currentDraft.browser?.web_search_enabled ?? true}
+                          onChange={(v) => void patchCategory("browser", { web_search_enabled: v })}
+                        />
+                      </SettingRow>
+                      <SettingRow label="Preferred Search Provider">
+                        <select
+                          value={currentDraft.browser?.preferred_search_provider ?? "auto"}
+                          onChange={(e) =>
+                            void patchCategory("browser", { preferred_search_provider: e.target.value })
+                          }
+                          className="rounded-xl bg-black/40 border border-white/10 px-2.5 py-1.5 text-xs text-white"
+                        >
+                          <option value="auto">Automatic (Recommended)</option>
+                          <option value="duckduckgo_lite">DuckDuckGo Lite</option>
+                          <option value="duckduckgo_html">DuckDuckGo HTML</option>
+                          <option value="bing_rss">Bing Search RSS</option>
+                          <option value="bing_news_rss">Bing News RSS</option>
+                          <option value="wikipedia">Wikipedia</option>
+                          <option value="playwright_ddg">Managed Browser Search</option>
+                        </select>
+                      </SettingRow>
+                      <SettingRow label="Default Research Mode">
+                        <select
+                          value={currentDraft.browser?.default_research_mode ?? "standard"}
+                          onChange={(e) =>
+                            void patchCategory("browser", { default_research_mode: e.target.value })
+                          }
+                          className="rounded-xl bg-black/40 border border-white/10 px-2.5 py-1.5 text-xs text-white"
+                        >
+                          <option value="quick">Quick (1 query, up to 2 sources)</option>
+                          <option value="standard">Standard (2 queries, up to 3 sources)</option>
+                          <option value="detailed">Detailed (3 queries, up to 5 sources)</option>
+                        </select>
+                      </SettingRow>
+                      <SettingRow label="Max Research Sources (2–5)">
+                        <select
+                          value={currentDraft.browser?.research_max_sources ?? 5}
+                          onChange={(e) =>
+                            void patchCategory("browser", { research_max_sources: Number(e.target.value) || 5 })
+                          }
+                          className="rounded-xl bg-black/40 border border-white/10 px-2.5 py-1.5 text-xs text-white"
+                        >
+                          <option value={2}>2 Sources</option>
+                          <option value={3}>3 Sources</option>
+                          <option value={4}>4 Sources</option>
+                          <option value={5}>5 Sources (Max)</option>
+                        </select>
+                      </SettingRow>
+                      <SettingRow label="Research Reports Directory" description="Folder for saved .md, .txt, and .pdf reports.">
+                        <input
+                          type="text"
+                          value={currentDraft.browser?.research_reports_dir ?? ""}
+                          placeholder="~/Documents/JARVIS/Research"
+                          onChange={(e) =>
+                            void patchCategory("browser", { research_reports_dir: e.target.value })
+                          }
+                          className="w-52 rounded-xl bg-black/40 border border-white/10 px-2.5 py-1 text-xs text-white placeholder-neutral-500"
+                        />
+                      </SettingRow>
+                      <SettingRow label="Enable Short-Lived Search Cache">
+                        <ToggleSwitch
+                          checked={currentDraft.browser?.search_cache_enabled ?? true}
+                          onChange={(v) => void patchCategory("browser", { search_cache_enabled: v })}
+                        />
+                      </SettingRow>
+                      <SettingRow label="Clear Search & Webpage Caches">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void backendClient.clearWebCaches().then(() => {
+                              setNotice("Cleared ephemeral search & webpage caches.");
+                              window.setTimeout(() => setNotice(null), 2400);
+                            });
+                          }}
+                          className="px-3 py-1.5 rounded-xl text-xs bg-white/10 hover:bg-white/16 border border-white/15 text-white cursor-pointer"
+                        >
+                          Clear Caches
+                        </button>
+                      </SettingRow>
+                    </SettingCard>
+
+                    {/* C. Download Settings */}
+                    <SettingCard title="Download Settings">
+                      <SettingRow label="Allow Authorized Document Downloads">
+                        <ToggleSwitch
+                          checked={currentDraft.browser?.downloads_enabled ?? true}
+                          onChange={(v) => void patchCategory("browser", { downloads_enabled: v })}
+                        />
+                      </SettingRow>
+                      <SettingRow label="Default Direct Download Folder" description="Blank uses ~/Downloads.">
+                        <input
+                          type="text"
+                          value={currentDraft.browser?.default_download_dir ?? ""}
+                          placeholder="~/Downloads"
+                          onChange={(e) =>
+                            void patchCategory("browser", { default_download_dir: e.target.value })
+                          }
+                          className="w-52 rounded-xl bg-black/40 border border-white/10 px-2.5 py-1 text-xs text-white placeholder-neutral-500"
+                        />
+                      </SettingRow>
+                      <SettingRow label="Maximum Download Size (MB)">
+                        <input
+                          type="number"
+                          min={5}
+                          max={200}
+                          value={currentDraft.general.max_download_mb ?? 50}
+                          onChange={(e) =>
+                            void patchCategory("general", {
+                              max_download_mb: Math.max(5, Math.min(200, Number(e.target.value) || 50)),
+                            })
+                          }
+                          className="w-20 rounded-xl bg-black/40 border border-white/10 px-2.5 py-1 text-xs text-white text-right"
+                        />
+                      </SettingRow>
+                      <SettingRow label="Allowed Safe Document Formats" description="Executables & macros remain permanently blocked.">
+                        <input
+                          type="text"
+                          value={(currentDraft.browser?.allowed_download_formats ?? [".pdf", ".docx", ".pptx", ".xlsx", ".csv", ".txt", ".md"]).join(", ")}
+                          onChange={(e) =>
+                            void patchCategory("browser", {
+                              allowed_download_formats: e.target.value.split(",").map((s) => s.trim()).filter(Boolean),
+                            })
+                          }
+                          className="w-52 rounded-xl bg-black/40 border border-white/10 px-2.5 py-1 text-xs text-white"
+                        />
+                      </SettingRow>
+                      <SettingRow label="Clean Temporary Download Artifacts" description="Remove incomplete .jarvis_partial files without touching user files.">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void backendClient.cleanupPartialDownloads().then((res) => {
+                              setNotice(`Cleaned ${res.removed} temporary partial file(s).`);
+                              window.setTimeout(() => setNotice(null), 2400);
+                            });
+                          }}
+                          className="px-3 py-1.5 rounded-xl text-xs bg-white/10 hover:bg-white/16 border border-white/15 text-white cursor-pointer"
+                        >
+                          Clean Partial Files
+                        </button>
+                      </SettingRow>
+                    </SettingCard>
+
+                    {/* D. Privacy, Security & Diagnostics */}
+                    <SettingCard title="Privacy, Security & Diagnostics">
+                      <SettingRow
+                        label="Allow Personal Chrome Tab Discovery"
+                        description="Opt-in AppleScript metadata only for frontmost normal Chrome window (never incognito, passwords, or cookies)."
+                      >
+                        <ToggleSwitch
+                          checked={currentDraft.browser?.allow_personal_chrome_tabs ?? false}
+                          onChange={(v) => void patchCategory("browser", { allow_personal_chrome_tabs: v })}
+                        />
+                      </SettingRow>
+                      <SettingRow
+                        label="Allow Active Public Webpage Reading"
+                        description="Opt-in permission to fetch public URLs from open Personal Chrome tabs."
+                      >
+                        <ToggleSwitch
+                          checked={currentDraft.browser?.allow_personal_chrome_reading ?? false}
+                          onChange={(v) => void patchCategory("browser", { allow_personal_chrome_reading: v })}
+                        />
+                      </SettingRow>
+                      <SettingRow
+                        label="Allow Authorized Browser Screen Analysis"
+                        description="Opt-in fallback for authenticated pages only when you also approve screen reading."
+                      >
+                        <ToggleSwitch
+                          checked={currentDraft.browser?.allow_browser_screen_analysis ?? false}
+                          onChange={(v) => void patchCategory("browser", { allow_browser_screen_analysis: v })}
+                        />
+                      </SettingRow>
+                      <SettingRow
+                        label="Restricted Sensitive Domains"
+                        description="Comma-separated domains added alongside built-in banking, password manager, healthcare & govt blocks."
+                      >
+                        <input
+                          type="text"
+                          value={(currentDraft.browser?.blocked_domains ?? []).join(", ")}
+                          placeholder="portal.example.edu, internal.corp"
+                          onChange={(e) =>
+                            void patchCategory("browser", {
+                              blocked_domains: e.target.value.split(",").map((s) => s.trim()).filter(Boolean),
+                            })
+                          }
+                          className="w-52 rounded-xl bg-black/40 border border-white/10 px-2.5 py-1 text-xs text-white placeholder-neutral-500"
+                        />
+                      </SettingRow>
+                      <SettingRow label="Privacy-Safe Browser Diagnostics" description="Logs only operation category, duration & status (zero URLs or content).">
+                        <ToggleSwitch
+                          checked={currentDraft.browser?.diagnostics_enabled ?? true}
+                          onChange={(v) => void patchCategory("browser", { diagnostics_enabled: v })}
+                        />
+                      </SettingRow>
+                      <SettingRow label="Clear Context & Diagnostic Logs">
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void backendClient.clearTemporaryBrowserContext().then(() => {
+                                setNotice("Temporary browser & research context cleared.");
+                                window.setTimeout(() => setNotice(null), 2400);
+                              });
+                            }}
+                            className="px-2.5 py-1.5 rounded-xl text-xs bg-white/10 hover:bg-white/16 border border-white/15 text-white cursor-pointer"
+                          >
+                            Clear Context
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void backendClient.clearBrowserDiagnostics().then((res) => {
+                                setNotice(`Cleared ${res.removed} diagnostic record(s).`);
+                                window.setTimeout(() => setNotice(null), 2400);
+                              });
+                            }}
+                            className="px-2.5 py-1.5 rounded-xl text-xs bg-white/10 hover:bg-white/16 border border-white/15 text-white cursor-pointer"
+                          >
+                            Clear Diagnostics
+                          </button>
+                        </div>
+                      </SettingRow>
+                    </SettingCard>
+
+                    {/* E. Local Service & Compatibility Health */}
+                    {settingsRuntime?.services && (
+                      <SettingCard title="Local Service & Compatibility Inspector">
+                        {Object.entries(settingsRuntime.services).map(([svcKey, svcInfo]) => (
+                          <SettingRow key={svcKey} label={svcInfo.label} description={svcInfo.detail}>
+                            <div className="flex items-center gap-2">
+                              <span className={`text-xs font-medium ${svcInfo.available ? "text-emerald-300" : "text-amber-300"}`}>
+                                {svcInfo.available ? "Ready" : "Unavailable"}
+                              </span>
+                              {svcKey === "ollama" && !svcInfo.available && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void backendClient.startOllamaIfNeeded().then((r) => {
+                                      setNotice(r.detail);
+                                      window.setTimeout(() => setNotice(null), 2600);
+                                    });
+                                  }}
+                                  className="px-2 py-1 rounded-lg text-[11px] bg-sky-500/20 border border-sky-400/35 text-sky-200 cursor-pointer"
+                                >
+                                  Start Ollama
+                                </button>
+                              )}
+                            </div>
+                          </SettingRow>
+                        ))}
+                      </SettingCard>
+                    )}
                   </div>
                 )}
 

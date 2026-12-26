@@ -44,6 +44,7 @@ class StoredMessage:
     seq: int
     tools_used: List[str] = field(default_factory=list)
     attachments: List[Dict[str, Any]] = field(default_factory=list)
+    sources: List[Dict[str, Any]] = field(default_factory=list)
     latency_ms: Optional[float] = None
     parent_version_id: Optional[str] = None
     error: Optional[str] = None
@@ -61,6 +62,7 @@ class StoredMessage:
             "seq": self.seq,
             "toolsUsed": self.tools_used,
             "attachments": self.attachments,
+            "sources": self.sources,
             "latencyMs": self.latency_ms,
             "parentVersionId": self.parent_version_id,
             "error": self.error,
@@ -143,6 +145,7 @@ class ConversationStore:
                     seq INTEGER NOT NULL,
                     tools_used_json TEXT NOT NULL DEFAULT '[]',
                     attachments_json TEXT NOT NULL DEFAULT '[]',
+                    sources_json TEXT NOT NULL DEFAULT '[]',
                     latency_ms REAL DEFAULT NULL,
                     parent_version_id TEXT DEFAULT NULL,
                     error TEXT DEFAULT NULL,
@@ -156,6 +159,14 @@ class ConversationStore:
                 );
                 """
             )
+            cols = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(conversation_messages)").fetchall()
+            }
+            if "sources_json" not in cols:
+                conn.execute(
+                    "ALTER TABLE conversation_messages ADD COLUMN sources_json TEXT NOT NULL DEFAULT '[]'"
+                )
             defaults = {
                 "restore_last_conversation": "true",
                 "last_conversation_id": "",
@@ -185,6 +196,7 @@ class ConversationStore:
             seq=int(row["seq"]),
             tools_used=json.loads(row["tools_used_json"] or "[]"),
             attachments=json.loads(row["attachments_json"] or "[]"),
+            sources=json.loads(row["sources_json"] or "[]") if "sources_json" in row.keys() else [],
             latency_ms=float(row["latency_ms"]) if row["latency_ms"] is not None else None,
             parent_version_id=row["parent_version_id"],
             error=row["error"],
@@ -393,6 +405,7 @@ class ConversationStore:
         content: str,
         tools_used: Optional[List[str]] = None,
         attachments: Optional[List[Dict[str, Any]]] = None,
+        sources: Optional[List[Dict[str, Any]]] = None,
         latency_ms: Optional[float] = None,
         parent_version_id: Optional[str] = None,
         error: Optional[str] = None,
@@ -434,7 +447,7 @@ class ConversationStore:
                         """
                         UPDATE conversation_messages
                         SET speaker = ?, personality_id = ?, content = ?, tools_used_json = ?,
-                            attachments_json = ?, latency_ms = ?, error = ?, stopped = ?
+                            attachments_json = ?, sources_json = ?, latency_ms = ?, error = ?, stopped = ?
                         WHERE id = ?
                         """,
                         (
@@ -443,6 +456,7 @@ class ConversationStore:
                             content,
                             json.dumps(tools_used or []),
                             json.dumps(attachments or []),
+                            json.dumps(sources or []),
                             latency_ms,
                             error,
                             int(stopped),
@@ -459,8 +473,8 @@ class ConversationStore:
                         """
                         INSERT INTO conversation_messages
                             (id, conversation_id, role, speaker, personality_id, content, created_at, seq,
-                             tools_used_json, attachments_json, latency_ms, parent_version_id, error, stopped)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                             tools_used_json, attachments_json, sources_json, latency_ms, parent_version_id, error, stopped)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             mid,
@@ -473,6 +487,7 @@ class ConversationStore:
                             seq,
                             json.dumps(tools_used or []),
                             json.dumps(attachments or []),
+                            json.dumps(sources or []),
                             latency_ms,
                             parent_version_id,
                             error,
@@ -494,6 +509,7 @@ class ConversationStore:
                     seq=seq,
                     tools_used=list(tools_used or []),
                     attachments=list(attachments or []),
+                    sources=list(sources or []),
                     latency_ms=latency_ms,
                     parent_version_id=parent_version_id,
                     error=error,

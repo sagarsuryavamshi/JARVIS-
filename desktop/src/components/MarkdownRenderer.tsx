@@ -5,6 +5,7 @@ import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { Check, Copy, Download, Maximize2, Minimize2, WrapText } from "lucide-react";
+import { backendClient } from "../services/backendClient";
 import { useAssistantStore } from "../stores/assistantStore";
 
 const EXT_MAP: Record<string, string> = {
@@ -182,7 +183,17 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
             const safe = sanitizeHref(href);
             if (!safe) return <span>{children}</span>;
             return (
-              <a href={safe} target="_blank" rel="noopener noreferrer">
+              <a
+                href={safe}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={(e) => {
+                  if (/^https?:/i.test(safe)) {
+                    e.preventDefault();
+                    void backendClient.openManagedBrowserUrl(safe, true);
+                  }
+                }}
+              >
                 {children}
               </a>
             );

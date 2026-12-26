@@ -23,7 +23,7 @@ from jarvis.vision.models import VisualSource
 logger = logging.getLogger("jarvis.attachments")
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff", ".tif", ".heic", ".heif"}
-DOCUMENT_EXTENSIONS = {".pdf", ".txt", ".md", ".markdown", ".docx", ".csv", ".pptx", ".ppt"}
+DOCUMENT_EXTENSIONS = {".pdf", ".txt", ".md", ".markdown", ".docx", ".csv", ".pptx", ".ppt", ".xlsx"}
 CODE_EXTENSIONS = {
     ".py": "python",
     ".c": "c",
@@ -285,14 +285,19 @@ class AttachmentManager:
 
             reader = PdfReader(str(path))
             pages = []
+            sparse_pages: List[int] = []
             for idx, page in enumerate(reader.pages, start=1):
                 extracted = (page.extract_text() or "").strip()
                 if extracted:
                     pages.append(f"[Page {idx}/{len(reader.pages)}]\n{extracted}")
+                if len(extracted) < 25:
+                    sparse_pages.append(idx)
             meta["page_count"] = len(reader.pages)
+            meta["sparse_pages"] = sparse_pages
             joined = "\n\n".join(pages).strip()
-            if not joined:
-                meta["warning"] = "PDF has no extractable text layer (scanned or image-only PDF)."
+            if not joined or len(joined) < 60:
+                meta["needs_ocr"] = True
+                meta["warning"] = "PDF has little or no extractable text layer (scanned or image-only PDF)."
             return joined, meta
 
         if ext == ".docx":
@@ -314,27 +319,82 @@ class AttachmentManager:
             return joined, meta
 
         if ext == ".pptx":
-            import zipfile
-            import xml.etree.ElementTree as ET
-
             slides_out: List[str] = []
-            with zipfile.ZipFile(path, "r") as zf:
-                slide_names = [
-                    n for n in zf.namelist()
-                    if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)
-                ]
-                slide_names.sort(
-                    key=lambda n: int(re.search(r"slide(\d+)\.xml$", n).group(1))
-                )
-                meta["page_count"] = len(slide_names)
-                for idx, sname in enumerate(slide_names, start=1):
-                    root = ET.fromstring(zf.read(sname))
-                    texts = [t.text.strip() for t in root.iter() if t.tag.endswith("}t") and t.text and t.text.strip()]
-                    if texts:
-                        slides_out.append(f"[Slide {idx}/{len(slide_names)}]\n" + "\n".join(texts))
+            try:
+                from pptx import Presentation
+
+                prs = Presentation(str(path))
+                meta["page_count"] = len(prs.slides)
+                for idx, slide in enumerate(prs.slides, start=1):
+                    slide_bits: List[str] = []
+                    for shape in slide.shapes:
+                        if getattr(shape, "has_text_frame", False) and shape.text_frame is not None:
+                            txt = "\n".join(
+                                p.text.strip() for p in shape.text_frame.paragraphs if p.text and p.text.strip()
+                            )
+                            if txt:
+                                slide_bits.append(txt)
+                        if getattr(shape, "has_table", False) and shape.table is not None:
+                            t_rows = []
+                            for row in shape.table.rows:
+                                cells = [" ".join(c.text.split()) for c in row.cells]
+                                if any(cells):
+                                    t_rows.append(" | ".join(cells))
+                            if t_rows:
+                                slide_bits.append("\n".join(t_rows))
+                    if getattr(slide, "has_notes_slide", False) and slide.notes_slide and slide.notes_slide.notes_text_frame:
+                        notes = slide.notes_slide.notes_text_frame.text.strip()
+                        if notes:
+                            slide_bits.append(f"[Notes] {notes}")
+                    if slide_bits:
+                        slides_out.append(f"[Slide {idx}/{len(prs.slides)}]\n" + "\n".join(slide_bits))
+            except Exception:
+                import zipfile
+                import xml.etree.ElementTree as ET
+
+                with zipfile.ZipFile(path, "r") as zf:
+                    slide_names = [
+                        n for n in zf.namelist()
+                        if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)
+                    ]
+                    slide_names.sort(
+                        key=lambda n: int(re.search(r"slide(\d+)\.xml$", n).group(1))
+                    )
+                    meta["page_count"] = len(slide_names)
+                    for idx, sname in enumerate(slide_names, start=1):
+                        root = ET.fromstring(zf.read(sname))
+                        texts = [t.text.strip() for t in root.iter() if t.tag.endswith("}t") and t.text and t.text.strip()]
+                        if texts:
+                            slides_out.append(f"[Slide {idx}/{len(slide_names)}]\n" + "\n".join(texts))
             joined = "\n\n".join(slides_out).strip()
             if not joined:
                 meta["warning"] = "PPTX presentation contains no extractable slide text."
+            return joined, meta
+
+        if ext == ".xlsx":
+            import openpyxl
+
+            wb = openpyxl.load_workbook(filename=str(path), read_only=True, data_only=True)
+            sheets_out: List[str] = []
+            try:
+                meta["page_count"] = len(wb.sheetnames)
+                for sheet_name in wb.sheetnames[:12]:
+                    ws = wb[sheet_name]
+                    rows_out: List[str] = []
+                    for r_idx, row in enumerate(ws.iter_rows(values_only=True), start=1):
+                        if r_idx > 250:
+                            rows_out.append(f"[Sheet truncated after 250 rows in '{sheet_name}'.]")
+                            break
+                        vals = ["" if v is None else str(v).strip() for v in row[:30]]
+                        if any(vals):
+                            rows_out.append(f"Row {r_idx}: " + " | ".join(vals))
+                    if rows_out:
+                        sheets_out.append(f"[Sheet: {sheet_name}]\n" + "\n".join(rows_out))
+            finally:
+                wb.close()
+            joined = "\n\n".join(sheets_out).strip()
+            if not joined:
+                meta["warning"] = "Excel workbook contains no readable cell values."
             return joined, meta
 
         if ext == ".ppt":

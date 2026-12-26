@@ -25,6 +25,8 @@ _EMOJI_SYMBOL_RE = re.compile(
 _LATEX_BLOCK_RE = re.compile(r"\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]")
 _LATEX_INLINE_RE = re.compile(r"\$([^$\n]+)\$|\\\(([^)]+)\\\)")
 _STRAY_SYMBOLS_RE = re.compile(r"[#*~`|]+")
+_RAW_URL_RE = re.compile(r"https?://[^\s)\]>]+", re.IGNORECASE)
+_CITATION_BRACKET_RE = re.compile(r"\s*\[\d+(?:\s*,\s*\d+)*\]")
 _WHITESPACE_RE = re.compile(r"\s+")
 
 _SENTENCE_BOUNDARY_RE = re.compile(r"(?<=[.!?])\s+|\n+")
@@ -37,6 +39,8 @@ def clean_for_speech(text: str) -> str:
     cleaned = _LATEX_BLOCK_RE.sub(" ", cleaned)
     cleaned = _LATEX_INLINE_RE.sub(lambda m: m.group(1) or m.group(2) or "", cleaned)
     cleaned = _MARKDOWN_LINK_RE.sub(r"\1", cleaned)
+    cleaned = _RAW_URL_RE.sub("", cleaned)
+    cleaned = _CITATION_BRACKET_RE.sub("", cleaned)
     cleaned = _HORIZONTAL_RULE_RE.sub(" ", cleaned)
     cleaned = _MARKDOWN_HEADER_RE.sub(" ", cleaned)
     cleaned = _MARKDOWN_BULLET_RE.sub(" ", cleaned)
@@ -147,13 +151,41 @@ class SentenceChunker:
     def __init__(self, min_chars: int = 40) -> None:
         self.min_chars = min_chars
         self._buffer = ""
+        self._in_code_fence = False
+        self._announced_code_skip = False
 
     def feed(self, text: str) -> List[str]:
-        """Add streamed text and return any complete speakable chunks."""
+        """Add streamed text and return any complete speakable chunks without reading large code blocks."""
         if not text:
             return []
 
         self._buffer += text
+        # Skip streaming multi-token fenced code blocks cleanly during voice output
+        while "```" in self._buffer:
+            idx = self._buffer.find("```")
+            if not self._in_code_fence:
+                before = self._buffer[:idx]
+                after = self._buffer[idx + 3 :]
+                if not self._announced_code_skip:
+                    self._announced_code_skip = True
+                    self._buffer = f"{before} Code snippet included. "
+                else:
+                    self._buffer = f"{before} "
+                self._in_code_fence = True
+                # If closing fence is already in the remainder, consume it too
+                if "```" in after:
+                    close_idx = after.find("```")
+                    self._in_code_fence = False
+                    self._buffer += after[close_idx + 3 :]
+                else:
+                    break
+            else:
+                self._buffer = self._buffer[idx + 3 :]
+                self._in_code_fence = False
+
+        if self._in_code_fence:
+            return []
+
         parts = _SENTENCE_BOUNDARY_RE.split(self._buffer)
         if len(parts) <= 1:
             return []
@@ -177,6 +209,12 @@ class SentenceChunker:
 
     def flush(self) -> str:
         """Flush any remaining buffered text at the end of the response."""
+        if self._in_code_fence:
+            self._buffer = ""
+            self._in_code_fence = False
+            self._announced_code_skip = False
+            return ""
         cleaned = clean_for_speech(self._buffer)
         self._buffer = ""
+        self._announced_code_skip = False
         return cleaned

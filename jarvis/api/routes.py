@@ -817,6 +817,36 @@ async def stream_agent_task(task_id: str, engine: JarvisEngine = Depends(get_eng
     return StreamingResponse(_gen(), media_type="text/event-stream")
 
 
+class BrowserOpenUrlBody(BaseModel):
+    url: str = Field(..., min_length=1, max_length=2000)
+    new_tab: bool = True
+
+
+@router.post("/browser/open", tags=["browser"])
+async def open_url_in_managed_browser(
+    body: BrowserOpenUrlBody,
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Safely open a cited or requested http/https URL inside the managed Phase 10.1 browser."""
+    _require_desktop_token(request)
+    from jarvis.tools.browser import validate_safe_url
+
+    safe_url = validate_safe_url(body.url)
+    action = "new_tab" if body.new_tab else "navigate"
+    res = await engine.tools.execute(
+        "browser_action",
+        {"action": action, "url": safe_url},
+        personality_id=engine.active_personality.id,
+    )
+    if not res.success:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=res.output or res.error or "Failed to open URL in managed browser.",
+        )
+    return {"opened": True, "url": res.data.get("url", safe_url), "title": res.data.get("title", "")}
+
+
 # ----------------------------------------------------------------------
 # Phase 9.9: Centralized Settings, Export/Import, Voice Preview & Diagnostics
 # ----------------------------------------------------------------------
@@ -925,8 +955,11 @@ def _collect_tts_engines_safe(engine: JarvisEngine) -> Dict[str, Any]:
 
 async def _gather_settings_runtime(engine: JarvisEngine) -> Dict[str, Any]:
     import platform as _plat
+    import socket as _sock
+    from pathlib import Path as _Path
     from jarvis import __version__
     from jarvis.platform import get_platform_adapter
+    from jarvis.tools.browser import get_browser_manager
 
     ollama_status = await engine.ollama.check_health()
     audio_devs = _collect_audio_devices_safe()
@@ -936,10 +969,21 @@ async def _gather_settings_runtime(engine: JarvisEngine) -> Dict[str, Any]:
         if hasattr(adapter, "check_all_permissions")
         else {}
     )
+    managed_stat = await get_browser_manager().health_check()
+    chrome_app = _Path("/Applications/Google Chrome.app").exists()
+    b_cfg = engine.desktop_settings.get().browser
+    # Fast non-blocking check if local internet DNS is reachable without making heavy web requests
+    internet_ok = False
+    try:
+        await asyncio.to_thread(_sock.getaddrinfo, "duckduckgo.com", 443, type=_sock.SOCK_STREAM)
+        internet_ok = True
+    except OSError:
+        internet_ok = False
+
     return {
         "app_name": "JARVIS",
         "app_version": __version__,
-        "active_phase": "Phase 9.10 — Standalone macOS Application",
+        "active_phase": "Phase 10.10 — Browser Intelligence, Optimization & Stabilization",
         "platform": {
             "system": _plat.system(),
             "release": _plat.release(),
@@ -951,6 +995,51 @@ async def _gather_settings_runtime(engine: JarvisEngine) -> Dict[str, Any]:
             "base_url": ollama_status.base_url,
             "configured_model": engine.ollama.model,
             "available_models": ollama_status.available_models,
+        },
+        "services": {
+            "ollama": {
+                "label": "Local Ollama LLM",
+                "available": ollama_status.reachable,
+                "detail": f"{engine.ollama.model} ({len(ollama_status.available_models)} model(s))" if ollama_status.reachable else "Not running on 127.0.0.1:11434",
+            },
+            "vaani_asr": {
+                "label": "Vaani-1 Speech Recognition",
+                "available": _Path(engine.settings.voice_asr_model_dir if hasattr(engine.settings, "voice_asr_model_dir") else "models").exists(),
+                "detail": "Configured local ASR",
+            },
+            "vision_model": {
+                "label": "Vision Engine",
+                "available": ollama_status.reachable,
+                "detail": getattr(engine.settings, "vision_model", "qwen2.5vl:7b"),
+            },
+            "embedding_model": {
+                "label": "Memory Embeddings",
+                "available": ollama_status.reachable,
+                "detail": engine.settings.memory_embedding_model,
+            },
+            "managed_browser": {
+                "label": "Managed Playwright Browser",
+                "available": bool(managed_stat.get("available")),
+                "detail": (
+                    f"Running ({managed_stat.get('tab_count', 0)} tab(s), recoveries={managed_stat.get('recovery_attempts', 0)})"
+                    if managed_stat.get("running")
+                    else ("Ready (lazy launch)" if managed_stat.get("available") else "Unavailable")
+                ),
+            },
+            "personal_chrome": {
+                "label": "Personal Google Chrome",
+                "available": chrome_app,
+                "detail": (
+                    "Installed · Tab discovery enabled"
+                    if (chrome_app and getattr(b_cfg, "allow_personal_chrome_tabs", False))
+                    else ("Installed · Tab discovery disabled (opt-in)" if chrome_app else "Not installed")
+                ),
+            },
+            "internet": {
+                "label": "Internet Connectivity",
+                "available": internet_ok,
+                "detail": "Online" if internet_ok else "Offline (local features still available)",
+            },
         },
         "voices": _collect_voices_safe(engine),
         "tts_engines": _collect_tts_engines_safe(engine),
@@ -1911,6 +2000,7 @@ async def chat_stream(
                             "total_duration_ms": event.total_duration_ms,
                             "prompt_eval_count": event.prompt_eval_count,
                             "eval_count": event.eval_count,
+                            "sources": event.sources,
                         }
                     )
                 yield f"data: {json.dumps(data)}\n\n"
@@ -2484,3 +2574,254 @@ async def stream_vision_events(engine: JarvisEngine = Depends(get_engine)) -> St
             engine.vision.remove_listener(_on_ev)
 
     return StreamingResponse(_gen(), media_type="text/event-stream")
+
+
+class BrowserOpenUrlBody(BaseModel):
+    url: str = Field(..., min_length=1, max_length=2000)
+    new_tab: bool = True
+
+
+@router.post("/browser/open", tags=["browser"])
+async def open_url_in_managed_browser(
+    body: BrowserOpenUrlBody,
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Safely open a cited or requested http/https URL inside the managed Phase 10.1 browser."""
+    _require_desktop_token(request)
+    from jarvis.tools.browser import validate_safe_url
+
+    safe_url = validate_safe_url(body.url)
+    action = "new_tab" if body.new_tab else "navigate"
+    res = await engine.tools.execute(
+        "browser_action",
+        {"action": action, "url": safe_url},
+        personality_id=engine.active_personality.id,
+    )
+    if not res.success:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=res.output or res.error or "Failed to open URL in managed browser.",
+        )
+    return {"opened": True, "url": res.data.get("url", safe_url), "title": res.data.get("title", "")}
+
+
+class DownloadRevealBody(BaseModel):
+    path: str = Field(..., min_length=1, max_length=1000)
+
+
+@router.post("/downloads/reveal", tags=["downloads"])
+async def reveal_downloaded_file_in_finder(
+    body: DownloadRevealBody,
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Reveal a validated local downloaded file in macOS Finder."""
+    _require_desktop_token(request)
+    from pathlib import Path as _Path
+    import subprocess
+    from jarvis.tools.security import default_authorized_roots, validate_path
+
+    dl_dirs = [_Path(d).expanduser().resolve() for d in (getattr(engine.desktop_settings.get().general, "download_directories", []) or [])]
+    res_dir = str(getattr(engine.desktop_settings.get().browser, "research_reports_dir", "") or "").strip()
+    extra_roots = [d for d in dl_dirs if d.is_dir()]
+    if res_dir:
+        rp = _Path(res_dir).expanduser().resolve()
+        if rp.is_dir():
+            extra_roots.append(rp)
+    roots = default_authorized_roots() + extra_roots
+    resolved = validate_path(body.path, authorized_roots=roots, must_exist=True)
+    res = await asyncio.to_thread(
+        subprocess.run,
+        ["open", "-R", str(resolved)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=res.stderr.strip() or "Failed to reveal file in Finder.",
+        )
+    return {"revealed": True, "path": str(resolved)}
+
+
+@router.get("/browser/tabs", tags=["browser"])
+async def list_permitted_browser_tabs(
+    request: Request,
+    source: Optional[str] = None,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """On-demand discovery of permitted Personal Chrome or Managed browser tabs."""
+    _require_desktop_token(request)
+    b_cfg = engine.desktop_settings.get().browser
+    explicit = None
+    if source in ("personal_chrome", "managed_playwright"):
+        explicit = source
+    elif source == "managed":
+        explicit = "managed_playwright"
+
+    resolved_browser, tabs, msg = await engine.unified_tabs.resolve_source_tabs(
+        explicit_browser=explicit,  # type: ignore[arg-type]
+        allow_personal_chrome_tabs=bool(getattr(b_cfg, "allow_personal_chrome_tabs", False)),
+        preferred_browser_source=getattr(b_cfg, "preferred_browser_source", "auto") or "auto",  # type: ignore[arg-type]
+        blocked_domains=list(getattr(b_cfg, "blocked_domains", []) or []),
+        active_only=False,
+    )
+    return {
+        "browser_source": resolved_browser,
+        "message": msg,
+        "max_comparison_tabs": int(getattr(b_cfg, "max_comparison_tabs", 4) or 4),
+        "tabs": [
+            {
+                "tab_index": t.tab_index,
+                "title": t.title,
+                "url": t.sanitized_url,
+                "domain": t.domain,
+                "active": t.active,
+                "browser_type": t.browser_type,
+                "sensitive_blocked": t.sensitive_blocked,
+                "sensitive_reason": t.sensitive_reason,
+                "likely_authenticated": t.likely_authenticated,
+            }
+            for t in tabs[:20]
+        ],
+    }
+
+
+@router.post("/browser/context/clear", tags=["browser"])
+async def clear_temporary_browser_context_route(
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Clear temporary conversation-scoped browser, tab, and search contexts."""
+    _require_desktop_token(request)
+    engine.clear_temporary_browser_context()
+    return {"cleared": True}
+
+
+@router.post("/research/open", tags=["research"])
+async def open_saved_research_report(
+    body: DownloadRevealBody,
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Open an explicitly user-clicked local research report (.md, .txt, .pdf)."""
+    _require_desktop_token(request)
+    from pathlib import Path as _Path
+    import subprocess
+    from jarvis.tools.research import default_research_reports_dir
+    from jarvis.tools.security import default_authorized_roots, validate_path
+
+    res_dir = str(getattr(engine.desktop_settings.get().browser, "research_reports_dir", "") or "").strip()
+    roots = default_authorized_roots() + [default_research_reports_dir()]
+    if res_dir:
+        roots.append(_Path(res_dir).expanduser().resolve())
+    resolved = validate_path(body.path, authorized_roots=roots, must_exist=True)
+    if resolved.suffix.lower() not in (".md", ".txt", ".pdf"):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported report file type.")
+    res = await asyncio.to_thread(
+        subprocess.run,
+        ["open", str(resolved)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=res.stderr.strip() or "Failed to open research report.",
+        )
+    return {"opened": True, "path": str(resolved)}
+
+
+@router.get("/browser/diagnostics", tags=["browser"])
+async def get_browser_diagnostics(
+    request: Request,
+    limit: int = 40,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Return strictly non-sensitive local browser activity diagnostics (zero URLs/queries/titles)."""
+    _require_desktop_token(request)
+    b_cfg = engine.desktop_settings.get().browser
+    return {
+        "enabled": bool(getattr(b_cfg, "diagnostics_enabled", True)),
+        "retention_days": int(getattr(b_cfg, "diagnostics_retention_days", 14) or 14),
+        "records": engine.browser_diagnostics.list_recent(limit=limit),
+    }
+
+
+@router.delete("/browser/diagnostics", tags=["browser"])
+async def clear_browser_diagnostics(
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Erase local browser diagnostic logs cleanly."""
+    _require_desktop_token(request)
+    removed = engine.browser_diagnostics.clear()
+    return {"cleared": True, "removed": removed}
+
+
+@router.post("/browser/search-cache/clear", tags=["browser"])
+async def clear_web_search_and_reader_caches(
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Clear ephemeral web search and extracted webpage caches."""
+    _require_desktop_token(request)
+    s_cnt = await engine.web_search.clear_cache()
+    r_cnt = await engine.web_reader.clear_cache()
+    return {"cleared": True, "search_entries": s_cnt, "page_entries": r_cnt}
+
+
+@router.post("/downloads/cleanup", tags=["downloads"])
+async def cleanup_temporary_downloads_route(
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Clean only JARVIS-owned .jarvis_partial files safely."""
+    _require_desktop_token(request)
+    from pathlib import Path as _Path
+
+    b_cfg = engine.desktop_settings.get().browser
+    d_cfg = str(getattr(b_cfg, "default_download_dir", "") or "").strip()
+    removed = engine.file_downloader.prune_partial_files(_Path(d_cfg) if d_cfg else None)
+    return {"cleaned": True, "removed": removed}
+
+
+@router.post("/browser/idle-cleanup", tags=["browser"])
+async def cleanup_idle_managed_browser(
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Release idle JARVIS-owned Playwright browser if inactive past threshold (or on request)."""
+    _require_desktop_token(request)
+    from jarvis.tools.browser import get_browser_manager
+
+    await get_browser_manager().close()
+    return {"closed": True}
+
+
+@router.post("/system/ollama/start", tags=["system"])
+async def start_local_ollama_if_needed(
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Authorized manual trigger to start local Ollama only if not already running (no duplicate spawns)."""
+    _require_desktop_token(request)
+    import subprocess
+    from pathlib import Path as _Path
+
+    health = await engine.ollama.check_health()
+    if health.reachable:
+        return {"running": True, "started": False, "detail": "Ollama is already running."}
+    ollama_app = _Path("/Applications/Ollama.app")
+    if ollama_app.is_dir():
+        await asyncio.to_thread(
+            subprocess.Popen,
+            ["open", "-g", "-a", str(ollama_app)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return {"running": False, "started": True, "detail": "Starting Ollama.app in background..."}
+    return {"running": False, "started": False, "detail": "Ollama.app was not found under /Applications."}

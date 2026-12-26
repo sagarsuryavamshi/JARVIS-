@@ -627,10 +627,18 @@ class DesktopBridge:
             )
         )
 
-    def _on_voice_stream_done(self, message_id: str, speaker: str, final_text: str, interrupted: bool) -> None:
+    def _on_voice_stream_done(
+        self,
+        message_id: str,
+        speaker: str,
+        final_text: str,
+        interrupted: bool,
+        sources: Optional[List[Dict[str, Any]]] = None,
+    ) -> None:
         cid = self._active_session_id or "desktop"
         is_temp = cid in self._temporary_sessions or self._active_conversation_temporary
         personality_id = self.engine.active_personality.id
+        clean_sources = list(sources or [])
         self._schedule_broadcast(
             DesktopEnvelope(
                 event_type="chat_done",
@@ -640,6 +648,8 @@ class DesktopBridge:
                     "content": final_text,
                     "assistant_name": speaker,
                     "personality_id": personality_id,
+                    "tools_used": ["web_search"] if clean_sources else [],
+                    "sources": clean_sources,
                     "spoken": True,
                     "interrupted": interrupted,
                 },
@@ -655,6 +665,8 @@ class DesktopBridge:
                         speaker=speaker,
                         personality_id=personality_id,
                         content=final_text,
+                        tools_used=["web_search"] if clean_sources else None,
+                        sources=clean_sources or None,
                         stopped=interrupted,
                     )
                     summary = await self.engine.conversations.get_conversation(cid)
@@ -1296,6 +1308,7 @@ class DesktopBridge:
             self._cancelled_request_ids.append(target_id)
             self._cancel_completion_pulse()
             self._reset_audio_telemetry()
+            self.engine.cancel_active_research(session_id)
             task = self._active_chat_tasks.pop(target_id, None)
             if task and not task.done():
                 task.cancel()
@@ -1371,6 +1384,7 @@ class DesktopBridge:
                 full_content: List[str] = []
                 last_session = session_id
                 tools_used: List[str] = []
+                sources_list: List[Dict[str, Any]] = []
                 pending_approval_id: Optional[str] = None
                 att_metas: List[Dict[str, Any]] = []
                 att_context = ""
@@ -1527,6 +1541,9 @@ class DesktopBridge:
                         if ev_tools:
                             tools_used.extend(ev_tools)
                             used_direct_tools.extend(ev_tools)
+                        ev_sources = getattr(ev, "sources", None)
+                        if ev_sources:
+                            sources_list = list(ev_sources)
                         ev_approval = getattr(ev, "pending_approval_id", None)
                         if ev_approval:
                             pending_approval_id = ev_approval
@@ -1561,6 +1578,7 @@ class DesktopBridge:
                                     personality_id=turn_personality_id,
                                     content=final_text,
                                     tools_used=unique_tools,
+                                    sources=sources_list or None,
                                     latency_ms=ev.total_duration_ms,
                                 )
                                 updated_conv = await self.engine.conversations.get_conversation(session_id)
@@ -1585,6 +1603,7 @@ class DesktopBridge:
                                         "assistant_name": turn_assistant_name,
                                         "personality_id": turn_personality_id,
                                         "tools_used": unique_tools,
+                                        "sources": sources_list,
                                         "pending_approval_id": pending_approval_id,
                                         "eval_count": ev.eval_count,
                                         "total_duration_ms": ev.total_duration_ms,

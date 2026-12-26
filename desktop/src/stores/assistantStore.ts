@@ -17,6 +17,7 @@ import type {
   PendingApproval,
   PersonalityProfileSummary,
   ReducedMotionPreference,
+  SearchSourceItem,
   SettingsCategoryId,
   SettingsRuntimeInfo,
 } from "../types/assistant";
@@ -194,7 +195,8 @@ interface AssistantStoreState {
     latencyMs?: number,
     conversationId?: string,
     personalityId?: string,
-    messageId?: string
+    messageId?: string,
+    sources?: SearchSourceItem[]
   ) => void;
   markMessageStatus: (
     conversationId: string,
@@ -660,13 +662,15 @@ export const useAssistantStore = create<AssistantStoreState>((set) => ({
     latencyMs,
     conversationId,
     personalityId,
-    messageId
+    messageId,
+    sources
   ) =>
     set((prev) => {
       const cid = conversationId || prev.activeConversationId;
       const targetId = messageId || `assistant-${requestId}`;
       const list = prev.messagesByConversation[cid] || [];
       const idx = list.findIndex((m) => m.id === targetId);
+      const cleanSources = sources && sources.length > 0 ? sources : undefined;
       let updated: ChatMessage[];
       if (idx === -1) {
         updated = [
@@ -681,6 +685,7 @@ export const useAssistantStore = create<AssistantStoreState>((set) => ({
             timestamp: new Date().toISOString(),
             streaming: false,
             toolsUsed,
+            sources: cleanSources,
             latencyMs,
           },
         ];
@@ -693,6 +698,7 @@ export const useAssistantStore = create<AssistantStoreState>((set) => ({
           content: content || updated[idx].content,
           streaming: false,
           toolsUsed,
+          sources: cleanSources || updated[idx].sources,
           latencyMs,
         };
       }

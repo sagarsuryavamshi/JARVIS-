@@ -175,10 +175,11 @@ class Settings(BaseSettings):
         ]
     )
 
-    # Phase 9.6: Desktop Multi-Conversation Storage & Attachments
+    # Phase 9.6 / 10.1: Desktop Multi-Conversation Storage, Attachments & Isolated Browser Profile
     conversations_db_path: str = "data/conversations.db"
     attachments_dir: str = "data/attachments"
     desktop_settings_path: str = "data/desktop_settings.json"
+    browser_profile_dir: str = "data/browser_profile"
     max_attachment_size_mb: int = Field(default=15, ge=1, le=100)
     max_attachment_text_chars: int = Field(default=14000, ge=1000, le=60000)
 
@@ -238,6 +239,7 @@ class Settings(BaseSettings):
             "conversations_db_path",
             "attachments_dir",
             "desktop_settings_path",
+            "browser_profile_dir",
             "tts_refs_dir",
         ):
             setattr(self, attr, _remap(getattr(self, attr), "data/", paths.data_dir))

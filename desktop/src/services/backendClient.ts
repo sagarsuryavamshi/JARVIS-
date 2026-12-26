@@ -8,6 +8,7 @@ import type {
   AttachmentMeta,
   AudioMetrics,
   BackendConnectionInfo,
+  BrowserTabItem,
   ChatMessage,
   ConversationSummary,
   DesktopEnvelope,
@@ -18,6 +19,7 @@ import type {
   MemoryStats,
   MemoryUiCategory,
   PendingApproval,
+  SearchSourceItem,
   SettingsRuntimeInfo,
   VisionAnalysisResult,
   VisionCameraFrameResult,
@@ -472,8 +474,11 @@ class DesktopBackendClient {
         const pid = typeof env.payload.personality_id === "string" ? env.payload.personality_id : undefined;
         const msgId = typeof env.payload.message_id === "string" ? env.payload.message_id : undefined;
         const tools = (env.payload.tools_used as string[]) || [];
+        const sources = Array.isArray(env.payload.sources)
+          ? (env.payload.sources as SearchSourceItem[])
+          : undefined;
         const ms = typeof env.payload.total_duration_ms === "number" ? env.payload.total_duration_ms : undefined;
-        store.finalizeAssistantMessage(doneReqId, speaker, content, tools, ms, convId, pid, msgId);
+        store.finalizeAssistantMessage(doneReqId, speaker, content, tools, ms, convId, pid, msgId, sources);
         const shouldSpeak =
           !env.payload.spoken &&
           (store.preferences.auto_speak_replies ||
@@ -1218,6 +1223,82 @@ class DesktopBackendClient {
 
   async getAgentTask(taskId: string): Promise<AgentTaskItem> {
     return this.fetchJson<AgentTaskItem>(`/agent/tasks/${encodeURIComponent(taskId)}`);
+  }
+
+  async openManagedBrowserUrl(url: string, newTab = true): Promise<void> {
+    try {
+      await this.fetchJson("/browser/open", {
+        method: "POST",
+        body: JSON.stringify({ url, new_tab: newTab }),
+      });
+    } catch {
+      if (typeof window !== "undefined") {
+        window.open(url, "_blank", "noopener,noreferrer");
+      }
+    }
+  }
+
+  async revealInFinder(path: string): Promise<void> {
+    await this.fetchJson("/downloads/reveal", {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    });
+  }
+
+  async listBrowserTabs(source?: "personal_chrome" | "managed_playwright"): Promise<{
+    browser_source?: string | null;
+    message?: string;
+    max_comparison_tabs?: number;
+    tabs: BrowserTabItem[];
+  }> {
+    const qs = source ? `?source=${encodeURIComponent(source)}` : "";
+    return this.fetchJson(`/browser/tabs${qs}`);
+  }
+
+  async clearTemporaryBrowserContext(): Promise<{ cleared: boolean }> {
+    return this.fetchJson("/browser/context/clear", { method: "POST" });
+  }
+
+  async openResearchReport(path: string): Promise<void> {
+    await this.fetchJson("/research/open", {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    });
+  }
+
+  async getBrowserDiagnostics(limit = 30): Promise<{
+    enabled: boolean;
+    retention_days: number;
+    records: Array<{
+      category: string;
+      timestamp: string;
+      duration_ms: number;
+      success: boolean;
+      recovery_attempts: number;
+      error_category?: string | null;
+    }>;
+  }> {
+    return this.fetchJson(`/browser/diagnostics?limit=${encodeURIComponent(String(limit))}`);
+  }
+
+  async clearBrowserDiagnostics(): Promise<{ cleared: boolean; removed: number }> {
+    return this.fetchJson("/browser/diagnostics", { method: "DELETE" });
+  }
+
+  async clearWebCaches(): Promise<{ cleared: boolean; search_entries: number; page_entries: number }> {
+    return this.fetchJson("/browser/search-cache/clear", { method: "POST" });
+  }
+
+  async cleanupPartialDownloads(): Promise<{ cleaned: boolean; removed: number }> {
+    return this.fetchJson("/downloads/cleanup", { method: "POST" });
+  }
+
+  async cleanupIdleBrowser(): Promise<{ closed: boolean }> {
+    return this.fetchJson("/browser/idle-cleanup", { method: "POST" });
+  }
+
+  async startOllamaIfNeeded(): Promise<{ running: boolean; started: boolean; detail: string }> {
+    return this.fetchJson("/system/ollama/start", { method: "POST" });
   }
 
   async createAgentTask(payload: {

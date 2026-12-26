@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import platform
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Protocol, Tuple, runtime_checkable
 
 
@@ -140,6 +142,18 @@ class MacOSPlatformAdapter:
         except Exception:
             files_st = "denied"
 
+        def _dir_perm_status(target_dir: Path) -> str:
+            try:
+                if not target_dir.exists():
+                    return "not_requested"
+                return "granted" if os.access(target_dir, os.R_OK) else "denied"
+            except Exception:
+                return "unknown"
+
+        downloads_st = _dir_perm_status(Path.home() / "Downloads")
+        documents_st = _dir_perm_status(Path.home() / "Documents")
+        chrome_installed = Path("/Applications/Google Chrome.app").exists()
+
         return {
             "microphone": {
                 "label": "Microphone",
@@ -169,7 +183,25 @@ class MacOSPlatformAdapter:
                 "label": "Automation (Apple Events)",
                 "status": "unknown",
                 "granted": False,
-                "reason": "Requested on demand by macOS when automating apps like Spotify or System Settings.",
+                "reason": "Requested on demand by macOS when reading permitted Chrome tab metadata or automating apps like Spotify.",
+            },
+            "personal_chrome": {
+                "label": "Personal Google Chrome",
+                "status": "granted" if chrome_installed else "not_requested",
+                "granted": chrome_installed,
+                "reason": "Optional opt-in for YouTube playback & permitted active tab metadata discovery.",
+            },
+            "downloads_dir": {
+                "label": "Downloads Folder",
+                "status": downloads_st,
+                "granted": downloads_st == "granted",
+                "reason": "On-demand discovery and reading of completed browser downloads in ~/Downloads.",
+            },
+            "documents_dir": {
+                "label": "Documents Folder",
+                "status": documents_st,
+                "granted": documents_st == "granted",
+                "reason": "Stores explicitly saved research reports in ~/Documents/JARVIS/Research.",
             },
             "notifications": {
                 "label": "Notifications",

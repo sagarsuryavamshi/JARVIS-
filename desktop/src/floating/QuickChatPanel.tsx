@@ -26,6 +26,7 @@ import {
   X,
 } from "lucide-react";
 import { BrandLogo } from "../components/BrandLogo";
+import { SearchSourcesList } from "../components/SearchSourcesList";
 import {
   clearFloatingBlurSuppression,
   isTauriEnv,
@@ -620,6 +621,10 @@ export function QuickChatPanel({
                           Thinking…
                         </span>
                       ) : null}
+
+                      {!isUser && !m.streaming && m.sources && m.sources.length > 0 && (
+                        <SearchSourcesList sources={m.sources} compact />
+                      )}
 
                       {!isUser && m.content && !m.streaming && (
                         <div className="mt-1 flex items-center gap-2 opacity-0 group-hover:opacity-100 transition-opacity">

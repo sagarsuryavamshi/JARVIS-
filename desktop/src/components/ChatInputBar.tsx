@@ -2,9 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
   Camera,
+  Check,
+  ChevronDown,
+  ChevronUp,
   FileCode2,
   FileText,
   Image as ImageIcon,
+  Layers,
   Mic,
   MicOff,
   Monitor,
@@ -21,7 +25,9 @@ import {
   useConversation,
   usePersonality,
 } from "../hooks/useAssistant";
+import { backendClient } from "../services/backendClient";
 import { useAssistantStore } from "../stores/assistantStore";
+import type { BrowserTabItem } from "../types/assistant";
 import { ComposerSnowCap } from "./WinterSnowEffect";
 
 function formatBytes(bytes: number): string {
@@ -54,10 +60,17 @@ export function ChatInputBar() {
   const [uploading, setUploading] = useState(false);
   const [attachError, setAttachError] = useState<string | null>(null);
   const [voicePending, setVoicePending] = useState(false);
+  const [tabsOpen, setTabsOpen] = useState(false);
+  const [researchDetailsOpen, setResearchDetailsOpen] = useState(true);
+  const [tabsLoading, setTabsLoading] = useState(false);
+  const [browserTabs, setBrowserTabs] = useState<BrowserTabItem[]>([]);
+  const [tabsMessage, setTabsMessage] = useState<string | null>(null);
+  const [selectedTabNums, setSelectedTabNums] = useState<number[]>([]);
   const voiceCooldownRef = useRef(0);
   const enterToSend = useAssistantStore((s) => s.appSettings?.chat.enter_to_send ?? true);
   const resolvedTheme = useAssistantStore((s) => s.resolvedTheme);
   const reducedMotionPref = useAssistantStore((s) => s.reducedMotionPref);
+  const activeTool = useAssistantStore((s) => s.activeTool);
   const isWinterTheme = resolvedTheme === "winter_charcoal";
 
   const isFriday = personality.id.toLowerCase() === "friday";
@@ -133,6 +146,77 @@ export function ChatInputBar() {
 
   return (
     <div className="w-full max-w-3xl mx-auto px-4 pb-5 pt-2">
+      {isStreaming && activeTool && activeTool.startsWith("Research [") && (() => {
+        const match = /^Research \[([^\]]+)\]\s*\(([^)]+)\):\s*(.+)$/.exec(activeTool);
+        const curStage = match ? match[1] : "Researching";
+        const readStats = match ? match[2] : "";
+        const detail = match ? match[3] : activeTool;
+        const stages = [
+          { key: "Planning", label: "Understanding request" },
+          { key: "Searching", label: "Searching relevant sources" },
+          { key: "Reading", label: "Reading selected sources" },
+          { key: "Analyzing", label: "Comparing findings" },
+          { key: "Generating report", label: "Preparing answer" },
+        ];
+        const stageIdx = Math.max(
+          0,
+          stages.findIndex((s) => curStage.toLowerCase().includes(s.key.toLowerCase()))
+        );
+        return (
+          <div className="mb-2 rounded-2xl bg-neutral-900/92 border border-neutral-800/85 px-3 py-2 text-xs text-neutral-300">
+            <div className="flex items-center justify-between gap-3">
+              <button
+                type="button"
+                onClick={() => setResearchDetailsOpen((v) => !v)}
+                className="flex items-center gap-2 min-w-0 text-left cursor-pointer"
+              >
+                <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse shrink-0" />
+                <span className="truncate font-medium text-neutral-100">{detail}</span>
+                {readStats && <span className="text-[10.5px] text-neutral-400 shrink-0">({readStats})</span>}
+                {researchDetailsOpen ? <ChevronUp size={12} className="shrink-0 text-neutral-500" /> : <ChevronDown size={12} className="shrink-0 text-neutral-500" />}
+              </button>
+              <button
+                type="button"
+                onClick={cancelRequest}
+                className="px-2 py-0.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/25 text-[10.5px] text-rose-300 cursor-pointer shrink-0"
+              >
+                Cancel research
+              </button>
+            </div>
+            {researchDetailsOpen && (
+              <div className="mt-2 pt-2 border-t border-neutral-800/75 grid grid-cols-1 sm:grid-cols-2 gap-1 text-[11px]">
+                {stages.map((st, idx) => {
+                  const done = idx < stageIdx;
+                  const active = idx === stageIdx;
+                  return (
+                    <div key={st.key} className={`flex items-center gap-1.5 ${done ? "text-emerald-300" : active ? "text-sky-300" : "text-neutral-500"}`}>
+                      {done ? <Check size={11} className="shrink-0" /> : <span className={`w-2 h-2 rounded-full shrink-0 ${active ? "bg-sky-400 animate-pulse" : "bg-neutral-700"}`} />}
+                      <span className="truncate">{active && curStage === "Reading" ? detail.split(" — ")[0] : st.label}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
+      {isStreaming && activeTool && !activeTool.startsWith("Research [") && /download|finding|extracting|reading document|validating/i.test(activeTool) && (
+        <div className="mb-2 flex items-center justify-between gap-3 rounded-xl bg-neutral-900/90 border border-neutral-800/80 px-3 py-1.5 text-xs text-neutral-300">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse shrink-0" />
+            <span className="truncate">{activeTool}</span>
+          </div>
+          <button
+            type="button"
+            onClick={cancelRequest}
+            className="text-[11px] text-rose-300 hover:text-rose-200 cursor-pointer shrink-0"
+          >
+            Cancel
+          </button>
+        </div>
+      )}
+
       {attachError && (
         <div className="mb-2 flex items-center justify-between rounded-xl bg-rose-950/35 border border-rose-500/30 px-3 py-1.5 text-xs text-rose-300">
           <span>{attachError}</span>
@@ -195,6 +279,76 @@ export function ChatInputBar() {
           isFriday ? "focus-within:border-pink-400/50" : "focus-within:border-sky-400/50"
         }`}
       >
+        {tabsOpen && (
+          <div className="absolute bottom-full left-0 mb-2 w-80 sm:w-96 rounded-2xl bg-neutral-950/96 border border-white/12 shadow-[0_16px_42px_rgba(0,0,0,0.65)] p-3 z-30">
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/10">
+              <span className="text-xs font-medium text-neutral-200">Select Browser Tabs (max 4)</span>
+              <button
+                type="button"
+                onClick={() => setTabsOpen(false)}
+                className="p-1 rounded-lg text-neutral-400 hover:text-white hover:bg-white/10 cursor-pointer"
+              >
+                <X size={12} />
+              </button>
+            </div>
+            {tabsLoading ? (
+              <div className="py-4 text-center text-[11px] text-neutral-400">Inspecting open tabs...</div>
+            ) : browserTabs.length === 0 ? (
+              <div className="py-3 text-[11px] text-neutral-400 leading-relaxed">
+                {tabsMessage || "No permitted browser tabs found."}
+              </div>
+            ) : (
+              <>
+                <div className="mt-2 max-h-48 overflow-y-auto thin-scrollbar space-y-1">
+                  {browserTabs.map((t) => {
+                    const checked = selectedTabNums.includes(t.tab_index);
+                    return (
+                      <button
+                        key={`${t.browser_type}-${t.tab_index}`}
+                        type="button"
+                        disabled={Boolean(t.sensitive_blocked)}
+                        onClick={() => {
+                          setSelectedTabNums((prev) =>
+                            prev.includes(t.tab_index)
+                              ? prev.filter((n) => n !== t.tab_index)
+                              : prev.length < 4
+                              ? [...prev, t.tab_index]
+                              : prev
+                          );
+                        }}
+                        className={`w-full flex items-center gap-2 rounded-xl px-2 py-1.5 text-left text-[11px] transition-colors cursor-pointer disabled:opacity-45 ${
+                          checked ? "bg-sky-500/20 border border-sky-400/40 text-white" : "hover:bg-white/[0.06] border border-transparent text-neutral-300"
+                        }`}
+                      >
+                        <span className="px-1.5 py-0.5 rounded bg-white/10 text-[10px] font-mono shrink-0">#{t.tab_index}</span>
+                        <span className="truncate flex-1">{t.title}</span>
+                        <span className="text-[10px] text-neutral-500 shrink-0">{t.domain}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="mt-2 pt-2 border-t border-white/10 flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={selectedTabNums.length === 0}
+                    onClick={() => {
+                      if (selectedTabNums.length === 1) {
+                        setDraft(`Summarize tab ${selectedTabNums[0]}`);
+                      } else if (selectedTabNums.length >= 2) {
+                        setDraft(`Compare tabs ${selectedTabNums.join(", ")}`);
+                      }
+                      if (interfaceMode === "immersive") setInterfaceMode("chat");
+                      setTabsOpen(false);
+                    }}
+                    className="px-3 py-1 rounded-xl text-[11px] bg-sky-500/25 hover:bg-sky-500/35 border border-sky-400/40 text-sky-100 disabled:opacity-40 cursor-pointer"
+                  >
+                    {selectedTabNums.length >= 2 ? `Compare (${selectedTabNums.length})` : "Read Selected"}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        )}
         {isWinterTheme && (
           <ComposerSnowCap paused={reducedMotionPref === "reduced"} />
         )}
@@ -229,6 +383,36 @@ export function ChatInputBar() {
           className="hidden sm:inline-flex p-2 rounded-full text-neutral-400 hover:text-white hover:bg-neutral-800 transition-colors cursor-pointer disabled:opacity-40"
         >
           <Monitor size={15} />
+        </button>
+
+        <button
+          type="button"
+          disabled={!connected || uploading}
+          title="Select open browser tabs to read or compare"
+          aria-label="Select browser tabs"
+          onClick={() => {
+            const nextOpen = !tabsOpen;
+            setTabsOpen(nextOpen);
+            if (nextOpen) {
+              setSelectedTabNums([]);
+              setTabsLoading(true);
+              setTabsMessage(null);
+              void backendClient
+                .listBrowserTabs()
+                .then((res) => {
+                  setBrowserTabs(res.tabs || []);
+                  setTabsMessage(res.message || null);
+                })
+                .catch((err) => {
+                  setBrowserTabs([]);
+                  setTabsMessage(err instanceof Error ? err.message : "Could not load browser tabs.");
+                })
+                .finally(() => setTabsLoading(false));
+            }
+          }}
+          className="hidden sm:inline-flex p-2 rounded-full text-neutral-400 hover:text-white hover:bg-neutral-800 transition-colors cursor-pointer disabled:opacity-40"
+        >
+          <Layers size={15} />
         </button>
 
         <button
