@@ -17,13 +17,14 @@ _GREETINGS = {
 }
 _DEEP = re.compile(
     r"\b(?:debug(?:ging)?|troubleshoot|refactor|implement|optimi[sz]e|diagnose|"
-    r"prove|derive|analyse|analyze|evaluate|design|architect|compare|contrast|"
-    r"traceback|segfault|deadlock|trade[- ]?offs?|root cause|time complexity|"
+    r"prove|derive|analyse|analyze|evaluate|design|architect|compare|contrast|recommend|"
+    r"traceback|segfault|deadlock|trade[- ]?offs?|root cause|potential causes?|time complexity|"
     r"step[- ]by[- ]step|think (?:deeply|carefully)|in detail|walk me through|"
-    r"(?:write|generate|create|build|fix|review|explain|solve|plan)\b.{0,70}\b"
-    r"(?:code|script|query|function|algorithm|program|app|bug|error|equation|"
-    r"problem|solution|architecture|plan|itinerary|schedule|roadmap|python|java)|"
-    r"plan (?:a|an|my|our|the)|solve for|(?:code|bug|error) (?:likho|samjhao|theek))\b"
+    r"(?:write|generate|create|build|fix|review|explain|solve|plan|examine|inspect)\b.{0,80}\b"
+    r"(?:code|script|query|function|algorithm|algorithms|program|app|bug|error|traceback|equation|"
+    r"problem|solution|architecture|plan|itinerary|schedule|roadmap|project|directory|python|java)|"
+    r"plan (?:a|an|my|our|the)|solve for|(?:code|bug|error) (?:likho|samjhao|theek)|"
+    r"(?:kaun\s*sa|konsa)\s+(?:best|behtar|suitable)|(?:compare|tulna)\s+kar[oe]?)\b"
     r"|```|(?:विश्लेषण|समझाओ|विस्तार से|हल करो|कोड लिखो|योजना बनाओ|तुलना)",
     re.IGNORECASE,
 )
@@ -44,7 +45,8 @@ def choose_response(
         return ResponsePlan(override)
     normalized = " ".join(message.casefold().split()).strip(" .,!?।…")
     if not agent and not has_attachment:
-        greeting = _GREETINGS.get(normalized)
+        greet_key = re.sub(r"[\s,]+(?:jarvis|friday|sir|boss)$", "", normalized).strip()
+        greeting = _GREETINGS.get(greet_key) or _GREETINGS.get(normalized)
         if greeting:
             return ResponsePlan(False, f"{greeting}, {address}." if address else f"{greeting}.")
     if model.split(":")[0].split("/")[-1].lower() != "qwen3":

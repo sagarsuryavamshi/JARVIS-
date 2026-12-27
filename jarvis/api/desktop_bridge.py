@@ -75,6 +75,10 @@ class DesktopBridge:
         self._completion_timer: Optional[asyncio.Task] = None
         self._cancelled_request_ids: Deque[str] = collections.deque(maxlen=128)
         self._cancelled_task_ids: Deque[str] = collections.deque(maxlen=128)
+        self._task_snapshots_by_conv: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        self._seen_agent_seqs: Dict[str, int] = {}
+        self._resolving_approvals: Set[str] = set()
+        self._active_activity: str = "ready"
         self._last_audio_emit_at: float = 0.0
         self._last_audio_nonzero: bool = False
         self._audio_seq: int = 0
@@ -203,6 +207,17 @@ class DesktopBridge:
         if self._voice_state in (VoiceState.LISTENING, VoiceState.ACTIVATED):
             return "listening"
         if self._task_running or self._last_tool:
+            act = (self._active_activity or "").lower()
+            if act in (
+                "planning",
+                "researching",
+                "analyzing",
+                "generating",
+                "recovering",
+                "verifying",
+                "cancelling",
+            ):
+                return act
             return "executing"
         if self._chat_busy or self._voice_state == VoiceState.THINKING:
             return "thinking"
@@ -323,11 +338,17 @@ class DesktopBridge:
                 "model": self._ollama_model,
             },
             "active_tool": self._last_tool,
+            "active_activity": self._active_activity,
             "task_running": self._task_running,
             "task_progress": self._task_progress,
             "active_task_id": self._active_task_id,
             "active_conversation_id": self._active_session_id,
             "active_conversation_temporary": self._active_conversation_temporary,
+            "conversation_tasks": list(self._task_snapshots_by_conv.get(self._active_session_id, {}).values()),
+            "all_conversation_tasks": {
+                cid: list(tmap.values())
+                for cid, tmap in self._task_snapshots_by_conv.items()
+            },
             "speaking_message_id": self._speaking_message_id,
             "pending_approval": self._pending_approval,
             "error": self._error_message,
@@ -354,36 +375,96 @@ class DesktopBridge:
             )
         )
 
-    def _on_agent_event(self, ev: AgentEvent) -> None:
-        if ev.task_id in self._cancelled_task_ids and ev.event != "cancelled":
+    def _record_task_snapshot(self, conv_id: str, task_id: str, snap: Optional[Dict[str, Any]]) -> None:
+        if not isinstance(snap, dict):
             return
+        cid = (conv_id or self._active_session_id or "desktop").strip()
+        bucket = self._task_snapshots_by_conv.setdefault(cid, {})
+        bucket[task_id] = snap
+        # Keep per-conversation bucket bounded to 6 most recent tasks without dropping running tasks
+        if len(bucket) > 6:
+            terminal_keys = [
+                k
+                for k, v in bucket.items()
+                if str(v.get("state", "")).lower()
+                in ("completed", "partially_completed", "failed", "cancelled", "waiting_for_clarification")
+                and k != task_id
+            ]
+            for old_k in terminal_keys[: len(bucket) - 6]:
+                bucket.pop(old_k, None)
+        # Keep total cached conversations and seq tracking bounded across long-running sessions
+        if len(self._task_snapshots_by_conv) > 24:
+            for old_cid in list(self._task_snapshots_by_conv.keys()):
+                if old_cid != cid and old_cid != self._active_session_id:
+                    self._task_snapshots_by_conv.pop(old_cid, None)
+                    if len(self._task_snapshots_by_conv) <= 24:
+                        break
+        if len(self._seen_agent_seqs) > 256:
+            for old_tid in list(self._seen_agent_seqs.keys())[: len(self._seen_agent_seqs) - 256]:
+                if old_tid != task_id:
+                    self._seen_agent_seqs.pop(old_tid, None)
 
+    def _on_agent_event(self, ev: AgentEvent) -> None:
+        if ev.task_id in self._cancelled_task_ids and ev.event not in ("cancelled", "cancelling"):
+            return
+        if ev.seq > 0:
+            last_seq = self._seen_agent_seqs.get(ev.task_id, 0)
+            if ev.seq <= last_seq:
+                return
+            self._seen_agent_seqs[ev.task_id] = ev.seq
+
+        conv_id = (ev.session_id or self._active_session_id or "desktop").strip()
         progress_val: Optional[float] = ev.progress
-        if ev.event in ("planning", "replanned"):
+        ev_act = (ev.activity or "").lower()
+        if ev.event in ("task_created", "planning", "planning_started", "replanned"):
             self._cancel_completion_pulse()
             self._error_message = None
             self._task_running = True
             self._active_task_id = ev.task_id
+            self._active_activity = ev_act or "planning"
             self._last_tool = ev.message or ev.step_id
             if ev.event == "replanned":
                 self._pending_approval = None
             progress_val = None
             self._task_progress = None
-        elif ev.event in ("step_started", "step_completed"):
+        elif ev.event in ("execution_started", "step_started", "step_completed"):
             self._cancel_completion_pulse()
             self._error_message = None
             self._task_running = True
             self._active_task_id = ev.task_id
+            self._active_activity = (
+                "executing" if ev_act in ("", "running") else ev_act
+            )
             self._last_tool = ev.message or ev.step_id
             self._task_progress = float(ev.progress) if ev.progress is not None else None
             progress_val = self._task_progress
+        elif ev.event in ("step_failed", "recovering"):
+            self._cancel_completion_pulse()
+            self._task_running = True
+            self._active_task_id = ev.task_id
+            self._active_activity = "recovering" if ev.event == "recovering" else (self._active_activity or "executing")
+            self._last_tool = ev.message or ev.step_id
+        elif ev.event in ("verifying", "verification_started", "verification_completed"):
+            self._cancel_completion_pulse()
+            self._task_running = True
+            self._active_task_id = ev.task_id
+            self._active_activity = "verifying"
+            self._last_tool = ev.message or "Verifying results..."
+        elif ev.event == "cancelling":
+            self._cancel_completion_pulse()
+            self._task_running = True
+            self._active_task_id = ev.task_id
+            self._active_activity = "cancelling"
+            self._last_tool = ev.message or "Stopping task..."
         elif ev.event == "waiting_for_approval":
             self._cancel_completion_pulse()
             self._task_running = False
             self._active_task_id = ev.task_id
+            self._active_activity = "approval"
             self._last_tool = ev.message
             self._pending_approval = self._lookup_pending_approval(
                 task_id=ev.task_id,
+                session_id=conv_id,
                 fallback_summary=ev.message,
             )
             self._schedule_broadcast(
@@ -396,6 +477,7 @@ class DesktopBridge:
         elif ev.event == "completed":
             self._task_running = False
             self._active_task_id = None
+            self._active_activity = "complete"
             self._task_progress = 1.0
             self._last_tool = None
             self._pending_approval = None
@@ -404,6 +486,15 @@ class DesktopBridge:
             self._cancel_completion_pulse()
             self._task_running = False
             self._active_task_id = None
+            self._active_activity = "complete"
+            self._task_progress = None
+            self._last_tool = None
+            self._pending_approval = None
+        elif ev.event == "clarification_required":
+            self._cancel_completion_pulse()
+            self._task_running = False
+            self._active_task_id = None
+            self._active_activity = "ready"
             self._task_progress = None
             self._last_tool = None
             self._pending_approval = None
@@ -411,6 +502,7 @@ class DesktopBridge:
             self._cancel_completion_pulse()
             self._task_running = False
             self._active_task_id = None
+            self._active_activity = "error"
             self._task_progress = None
             self._last_tool = None
             self._pending_approval = None
@@ -421,16 +513,43 @@ class DesktopBridge:
             self._task_progress = None
             self._last_tool = None
             self._pending_approval = None
+            self._active_activity = "ready"
             if ev.event == "cancelled":
                 self._active_task_id = None
                 self._cancelled_task_ids.append(ev.task_id)
 
+        snap = dict(ev.task_snapshot) if isinstance(ev.task_snapshot, dict) else None
+        if snap is not None and ev.event == "waiting_for_approval" and snap.get("pending_approval") is None:
+            snap["pending_approval"] = self._pending_approval
+        if snap is not None:
+            self._record_task_snapshot(conv_id, ev.task_id, snap)
+
         self._assistant_state = self._compute_visual_state()
+        self._schedule_broadcast(
+            DesktopEnvelope(
+                event_type="task_progress",
+                request_id=ev.task_id,
+                payload={
+                    "event_id": f"{ev.task_id}:{ev.seq or uuid.uuid4().hex[:6]}",
+                    "event": ev.progress_event or ev.event,
+                    "legacy_event": ev.event,
+                    "seq": ev.seq,
+                    "task_id": ev.task_id,
+                    "conversation_id": conv_id,
+                    "activity": self._active_activity,
+                    "verification_status": ev.verification_status,
+                    "message": ev.message,
+                    "step_id": ev.step_id,
+                    "task": snap,
+                },
+            )
+        )
         self._schedule_broadcast(
             DesktopEnvelope(
                 event_type="tool_event",
                 request_id=ev.task_id,
                 payload={
+                    "conversation_id": conv_id,
                     "task_id": ev.task_id,
                     "state": ev.state,
                     "event": ev.event,
@@ -696,12 +815,21 @@ class DesktopBridge:
         else:
             existing = await self.engine.conversations.get_conversation(cid)
             if existing is not None:
-                turns = [
-                    {"role": m["role"], "content": m["content"]}
-                    for m in existing.get("messages", [])
-                ]
-                await self.engine.sessions.hydrate_session(cid, turns)
+                await self.engine.hydrate_conversation_context(
+                    cid,
+                    existing.get("messages", []),
+                    force_rehydrate=True,
+                )
                 await self.engine.conversations.update_preferences({"last_conversation_id": cid})
+            else:
+                self.engine.invalidate_conversation_context(cid)
+            if cid not in self._task_snapshots_by_conv:
+                try:
+                    persisted_tasks = await self.engine.agent.list_tasks(session_id=cid, limit=5)
+                    for pt in reversed(persisted_tasks):
+                        self._record_task_snapshot(cid, pt.task_id, pt.to_progress_snapshot())
+                except Exception as exc:
+                    logger.debug("Task snapshot preload skipped for %s: %s", cid, exc)
         await self.broadcast(
             DesktopEnvelope(
                 event_type="conversation_selected",
@@ -1203,6 +1331,10 @@ class DesktopBridge:
             approval_id = payload.get("approval_id")
             task_id = payload.get("task_id")
             session_id = str(payload.get("session_id") or self._active_session_id or "desktop")
+            dedup_key = f"{task_id or ''}:{approval_id or ''}"
+            if dedup_key in self._resolving_approvals:
+                return
+            self._resolving_approvals.add(dedup_key)
             self._cancel_completion_pulse()
             self._error_message = None
             try:
@@ -1224,6 +1356,7 @@ class DesktopBridge:
                                         event_type="transcript",
                                         request_id=req_id,
                                         payload={
+                                            "conversation_id": task.session_id,
                                             "role": "assistant",
                                             "speaker": self.engine.active_personality.assistant_name,
                                             "text": summary,
@@ -1236,17 +1369,21 @@ class DesktopBridge:
                                     DesktopEnvelope(event_type="error", request_id=req_id, error=str(exc))
                                 )
                             finally:
+                                self._resolving_approvals.discard(dedup_key)
                                 await self.broadcast(
                                     DesktopEnvelope(event_type="state_update", request_id=req_id, payload=self.snapshot_state())
                                 )
 
                         asyncio.create_task(_run_approved_task(), name=f"desktop-approve-{task_id}")
+                        return
                     else:
                         self._pending_approval = None
                         await self.engine.agent.cancel_task(str(task_id))
+                        self._resolving_approvals.discard(dedup_key)
                         await self.broadcast(
                             DesktopEnvelope(event_type="state_update", request_id=req_id, payload=self.snapshot_state())
                         )
+                        return
                 elif approval_id:
                     if decision == "approve":
                         pending = self.engine.tools.approvals.approve(str(approval_id))
@@ -1274,6 +1411,7 @@ class DesktopBridge:
                                 event_type="transcript",
                                 request_id=req_id,
                                 payload={
+                                    "conversation_id": pending.session_id or session_id,
                                     "role": "assistant",
                                     "speaker": self.engine.active_personality.assistant_name,
                                     "text": res.output,
@@ -1300,11 +1438,14 @@ class DesktopBridge:
                 await self.broadcast(
                     DesktopEnvelope(event_type="state_update", request_id=req_id, payload=self.snapshot_state())
                 )
+            finally:
+                self._resolving_approvals.discard(dedup_key)
             return
 
         if ev_type == "cancel_request":
             target_id = str(payload.get("request_id", req_id))
-            session_id = str(payload.get("session_id") or self._active_session_id or "desktop")
+            explicit_task_id = str(payload.get("task_id") or "").strip() or None
+            session_id = str(payload.get("session_id") or payload.get("conversation_id") or self._active_session_id or "desktop")
             self._cancelled_request_ids.append(target_id)
             self._cancel_completion_pulse()
             self._reset_audio_telemetry()
@@ -1312,9 +1453,10 @@ class DesktopBridge:
             task = self._active_chat_tasks.pop(target_id, None)
             if task and not task.done():
                 task.cancel()
-            if self._active_task_id:
+            cancel_tid = explicit_task_id or self._active_task_id
+            if cancel_tid:
                 try:
-                    await self.engine.agent.cancel_task(self._active_task_id)
+                    await self.engine.agent.cancel_task(cancel_tid)
                 except Exception:
                     pass
             else:
@@ -1330,6 +1472,7 @@ class DesktopBridge:
             self._active_request_id = None
             self._task_running = False
             self._task_progress = None
+            self._active_activity = "ready"
             self._last_tool = None
             self._pending_approval = None
             self._error_message = None
@@ -1421,11 +1564,10 @@ class DesktopBridge:
                     if not is_temp:
                         existing = await self.engine.conversations.get_conversation(session_id)
                         if existing is not None:
-                            turns = [
-                                {"role": m["role"], "content": m["content"]}
-                                for m in existing.get("messages", [])
-                            ]
-                            await self.engine.sessions.hydrate_session(session_id, turns)
+                            await self.engine.hydrate_conversation_context(
+                                session_id,
+                                existing.get("messages", []),
+                            )
                         await self.engine.conversations.update_preferences({"last_conversation_id": session_id})
 
                     if attachment_ids:
@@ -1487,13 +1629,18 @@ class DesktopBridge:
                     def _on_direct_tool_status(status_msg: str) -> None:
                         if req_id in self._cancelled_request_ids:
                             return
-                        self._last_tool = status_msg
-                        if not self._active_task_id:
+                        nonlocal used_agent
+                        if self._active_task_id:
+                            used_agent = True
+                            self._last_tool = status_msg
+                            self._task_running = True
+                        elif self._error_message:
+                            # Do not revert error/terminal state back to EXECUTING
+                            return
+                        else:
+                            self._last_tool = status_msg
                             self._task_running = True
                             self._task_progress = None
-                        else:
-                            nonlocal used_agent
-                            used_agent = True
                         self._schedule_broadcast(
                             DesktopEnvelope(
                                 event_type="tool_event",
@@ -1514,6 +1661,7 @@ class DesktopBridge:
                         on_tool_status=_on_direct_tool_status,
                         temporary=is_temp,
                         attachment_context=att_context or None,
+                        attachments_metadata=att_metas,
                     ):
                         if req_id in self._cancelled_request_ids:
                             break

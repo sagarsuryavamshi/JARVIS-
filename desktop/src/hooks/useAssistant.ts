@@ -1,9 +1,17 @@
 import { useAssistantStore } from "../stores/assistantStore";
 import { backendClient } from "../services/backendClient";
-import type { AttachmentMeta, ChatMessage, DesktopPreferences, InterfaceMode } from "../types/assistant";
+import { getPrimaryConversationTask } from "../services/taskProgressReducer";
+import type {
+  AttachmentMeta,
+  ChatMessage,
+  DesktopPreferences,
+  InterfaceMode,
+  TrackedTaskProgress,
+} from "../types/assistant";
 
 const EMPTY_MESSAGES: ChatMessage[] = [];
 const EMPTY_ATTACHMENTS: AttachmentMeta[] = [];
+const EMPTY_TASKS: TrackedTaskProgress[] = [];
 
 export function useAssistant() {
   const operationalState = useAssistantStore((s) => s.operationalState);
@@ -23,6 +31,7 @@ export function useAssistant() {
   const reducedMotionPref = useAssistantStore((s) => s.reducedMotionPref);
   const setReducedMotionPref = useAssistantStore((s) => s.setReducedMotionPref);
   const preferences = useAssistantStore((s) => s.preferences);
+  const resolvingApprovalKeys = useAssistantStore((s) => s.resolvingApprovalKeys);
   return {
     operationalState,
     activeTool,
@@ -41,8 +50,17 @@ export function useAssistant() {
     reducedMotionPref,
     setReducedMotionPref,
     preferences,
+    resolvingApprovalKeys,
     updatePreferences: (updates: Partial<DesktopPreferences>) => backendClient.updatePreferences(updates),
     resolveApproval: (decision: "approve" | "deny") => backendClient.resolveApproval(decision),
+    resolveTaskApproval: (
+      taskId: string | null | undefined,
+      approvalId: string | null | undefined,
+      decision: "approve" | "deny",
+      sessionId?: string
+    ) => backendClient.resolveTaskApproval(taskId, approvalId, decision, sessionId),
+    cancelTask: (taskId: string, conversationId?: string) =>
+      backendClient.cancelTask(taskId, conversationId),
     clearError: () => backendClient.acknowledgeError(),
   };
 }
@@ -66,6 +84,10 @@ export function useConversation() {
   const messages = useAssistantStore(
     (s) => s.messagesByConversation[s.activeConversationId] ?? s.messages ?? EMPTY_MESSAGES
   );
+  const tasks = useAssistantStore(
+    (s) => s.tasksByConversation[s.activeConversationId] ?? EMPTY_TASKS
+  );
+  const activeTask = getPrimaryConversationTask(tasks);
   const activeRequestId = useAssistantStore(
     (s) => s.activeRequestsByConversation[s.activeConversationId] ?? null
   );
@@ -86,6 +108,8 @@ export function useConversation() {
     activeConversationTemporary,
     conversations,
     messages,
+    tasks,
+    activeTask,
     activeRequestId,
     isStreaming: activeRequestId !== null,
     draft,

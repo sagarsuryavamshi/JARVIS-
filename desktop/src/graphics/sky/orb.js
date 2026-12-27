@@ -4,7 +4,7 @@ const TAU = 2 * Math.PI
 const clamp = v => Math.max(0, Math.min(1, v))
 const smooth = v => (v=clamp(v), v*v*(3-2*v))
 const ease = (from,to,duration,dt) => from+(to-from)*(1-Math.exp(-dt/duration))
-const states = ['ready','listening','thinking','speaking','executing','complete','muted','error','offline','approval']
+const states = ['ready','listening','thinking','speaking','executing','planning','researching','analyzing','generating','recovering','verifying','cancelling','cancelled','complete','muted','error','offline','approval']
 const vertex = `#version 300 es
 precision highp float;
 layout(location = 0) in vec3 dir;
@@ -262,7 +262,7 @@ function dynamics(initial = {}){
   let morphActive=false, morphTime=0, morphFrom=personality, morphTo=personality, morphRippleFired=false
   const u={time:.95,energy:0,band:0,shift:0,tap:10,reveal:1,persona:personality,
     work:0,mode:0,scan:0,x:0,y:0,opacity:1,muted:0,error:0,flash:0,think:0,listen:0,
-    say:0,success:0,approval:0,progress:null,stars:true,transparent:!!initial.transparent,reduced:false,clock:0,spin:0,
+    say:0,success:0,approval:0,recover:0,verify:0,research:0,generate:0,cancelling:0,progress:null,stars:true,transparent:!!initial.transparent,reduced:false,clock:0,spin:0,
     violet:0,emerge:0,morph:0,dock:dockTarget,dockTarget:dockTarget,lowBand:0,midBand:0,highBand:0,listenAmt:0,speakAmt:0,onset:0,
     breathScale:1,deformScale:1,sizeScale:1,
     jBase:[.028,.122,1.0],jNeon:[.025,.645,1.08],jHigh:[.57,1.12,1.26],
@@ -402,14 +402,21 @@ function dynamics(initial = {}){
       u.violet = 0; u.emerge = 0; u.morph = 0
     }
 
-    const activeWork = +(state==='executing' || (executing && state!=='error' && !reduce))
+    const activeThink = state==='thinking' ? 1 : state==='planning' ? .82 : state==='analyzing' ? .68 : 0
+    const workStates = state==='executing'||state==='researching'||state==='analyzing'||state==='generating'||state==='verifying'||state==='recovering'
+    const activeWork = +(workStates || (executing && !['error','approval','cancelling','cancelled','muted','offline'].includes(state)))
     blend('dock',dockTarget,dt,.14)
     u.dockTarget = dockTarget
     blend('work',activeWork,dt)
-    blend('think',+(state==='thinking'),dt)
+    blend('think',activeThink,dt)
     blend('listen',+(state==='listening'),dt,.14)
     blend('say',+(state==='speaking'),dt,.15)
     blend('approval',+(state==='approval'),dt)
+    blend('recover',+(state==='recovering'),dt)
+    blend('verify',+(state==='verifying'),dt)
+    blend('research',+(state==='researching'),dt)
+    blend('generate',+(state==='generating'),dt)
+    blend('cancelling',+(state==='cancelling'),dt,.14)
     blend('muted',+reduce,dt)
     blend('error',+(state==='error'),dt)
     blend('x',still?0:aimX,dt,.26)
@@ -447,15 +454,16 @@ function dynamics(initial = {}){
     if(!still){
       const eSpd = u.anim?.energySpeed ?? 1.0
       const execMult = u.anim?.executingIntensity ?? 1.0
-      u.spin+=dt*(.6+1.55*u.work*execMult+1.7*u.think + morphSpeed*.9)
+      const speedDamp = Math.max(.2, 1 - .72*u.cancelling - .7*u.muted)
+      u.spin+=dt*(.6+1.55*u.work*execMult+1.7*u.think+.42*u.research-.45*u.recover + morphSpeed*.9)*speedDamp
       const baseRate = (.34 + .18*u.persona) * eSpd
       u.time+=dt*(baseRate + .27*u.listen + .22*u.say + .36*u.energy + .18*u.midBand +
-          1.12*u.think + .75*u.work*execMult + morphSpeed)*(1-.7*u.muted)
+          1.12*u.think + (.75 + .22*u.generate)*u.work*execMult + morphSpeed)*speedDamp
     }
     const a=still?4:intro
     u.open=a
     u.mode=(clock*.57%1.4)-.12
-    u.scan=u.work
+    u.scan=clamp(u.work*(.85 + .35*u.research + .38*u.verify))*(1 - .7*u.cancelling)
     u.reveal=(.02+.98*smooth((a-.27)/1.09)+.042*Math.exp(-((a-1.28)**2)/.052))*
       (1 - .13*morphContract - .125*u.think - .105*u.muted)
     u.opacity=smooth((a-.1)/.65) * (u._baseOpacity ?? 1.0)
@@ -496,6 +504,7 @@ function makeField(){
   const hue=(u,dim=false)=>{
     const f=u.persona, v=u.violet||0, e=Math.max(u.error,u.approval)
     if(e>.5)return '255,183,105'
+    if(u.recover>.55)return '246,196,120'
     if(u.muted>.6)return '168,178,201'
     if(!dim && u.particleRgb && v < .05)return u.particleRgb.join(',')
     if(dim && u.glowRgb && v < .05)return u.glowRgb.join(',')
@@ -660,6 +669,14 @@ function makeField(){
     if(u.approval>.01){
       c.lineWidth=1.2;c.strokeStyle='rgba(255,190,111,'+u.approval*.62+')'
       c.beginPath();c.arc(0,0,r*1.18,0,TAU);c.stroke()
+    }
+    if(u.recover>.01){
+      c.lineWidth=1.05;c.strokeStyle='rgba(246,196,120,'+u.recover*(.36+.14*Math.sin(t*3.2))+')'
+      c.beginPath();c.arc(0,0,r*1.14,0,TAU);c.stroke()
+    }
+    if(u.verify>.01){
+      c.lineWidth=1.15;c.strokeStyle='rgba('+col+','+u.verify*.48+')'
+      c.beginPath();c.arc(0,0,r*1.10,-Math.PI/2,-Math.PI/2+TAU*(.25+.75*((clock*.65)%1)));c.stroke()
     }
     const ripple=(rr,alpha)=>{
       c.strokeStyle='rgba('+col+','+clamp(alpha)+')';c.lineWidth=1.15

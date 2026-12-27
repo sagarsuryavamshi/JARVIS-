@@ -1,18 +1,27 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, EyeOff } from "lucide-react";
 import { useAssistant, useConversation } from "../hooks/useAssistant";
+import { backendClient } from "../services/backendClient";
 import { useAssistantStore } from "../stores/assistantStore";
 import { MessageBubble } from "./MessageBubble";
+import { TaskProgressCard } from "./TaskProgressCard";
 
 const MESSAGE_WINDOW_STEP = 60;
 
 export function ConversationPanel() {
-  const { interfaceMode, preferences } = useAssistant();
+  const {
+    interfaceMode,
+    preferences,
+    resolvingApprovalKeys,
+    cancelTask,
+    resolveTaskApproval,
+  } = useAssistant();
   const chatCfg = useAssistantStore((s) => s.appSettings?.chat);
   const {
     activeConversationId,
     activeConversationTemporary,
     messages,
+    activeTask,
     speakingMessageId,
     editAndResend,
     regenerateMessage,
@@ -139,6 +148,19 @@ export function ConversationPanel() {
           />
         ))}
       </div>
+
+      {activeTask && (
+        <div className="px-2 sm:px-4 pt-1 pb-2 shrink-0">
+          <TaskProgressCard
+            task={activeTask}
+            resolvingApprovalKeys={resolvingApprovalKeys}
+            onCancel={(tid, cid) => cancelTask(tid, cid)}
+            onResolveApproval={(tid, aid, dec, cid) => resolveTaskApproval(tid, aid, dec, cid)}
+            onOpenUrl={(url) => void backendClient.openManagedBrowserUrl(url, true)}
+            onRevealPath={(path) => void backendClient.revealInFinder(path)}
+          />
+        </div>
+      )}
 
       {showJumpToLatest && (
         <div className="pointer-events-none absolute bottom-3 inset-x-0 flex justify-center">

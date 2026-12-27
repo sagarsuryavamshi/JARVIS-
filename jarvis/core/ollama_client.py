@@ -192,6 +192,7 @@ class OllamaClient:
         tools: Optional[List[Dict[str, Any]]] = None,
         model: Optional[str] = None,
         keep_alive: Optional[Any] = None,
+        response_format: Optional[Any] = None,
     ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
             "model": model or self.model,
@@ -204,6 +205,8 @@ class OllamaClient:
             payload["options"] = options
         if tools:
             payload["tools"] = tools
+        if response_format is not None:
+            payload["format"] = response_format
         return payload
 
     @staticmethod
@@ -232,6 +235,7 @@ class OllamaClient:
         tools: Optional[List[Dict[str, Any]]] = None,
         model: Optional[str] = None,
         keep_alive: Optional[Any] = None,
+        response_format: Optional[Any] = None,
     ) -> OllamaChatResult:
         """Send a non-streaming chat request to Ollama."""
         client = await self._get_client()
@@ -244,6 +248,7 @@ class OllamaClient:
             tools=tools,
             model=target_model,
             keep_alive=keep_alive,
+            response_format=response_format,
         )
 
         try:

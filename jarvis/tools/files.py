@@ -47,20 +47,37 @@ class ManageFileArgs(BaseModel):
     destination: Optional[str] = Field(default=None, max_length=500)
     content: Optional[str] = Field(default=None, max_length=200000)
     overwrite: bool = False
+    conflict_strategy: Literal["error", "rename", "overwrite"] = "error"
 
 
 class OrganizeDownloadsArgs(BaseModel):
     directory: Optional[str] = Field(default=None, max_length=500)
     dry_run: bool = False
+    extensions_filter: Optional[List[str]] = Field(default=None, max_length=20)
+    conflict_safe_rename: bool = True
+
+
+def unique_conflict_safe_path(target: Path) -> Path:
+    """Return a non-colliding file path like 'name (1).ext' when `target` already exists."""
+    if not target.exists():
+        return target
+    stem = target.stem
+    suffix = target.suffix
+    parent = target.parent
+    for idx in range(1, 500):
+        cand = parent / f"{stem} ({idx}){suffix}"
+        if not cand.exists():
+            return cand
+    raise FileExistsError(f"Could not find unique non-conflicting filename for {target}")
 
 
 def _manage_file_risk(args: ManageFileArgs) -> RiskLevel:
-    if args.action == "trash" or args.overwrite:
+    if args.action == "trash" or args.overwrite or args.conflict_strategy == "overwrite":
         return RiskLevel.CONFIRMATION_REQUIRED
     if args.action in ("rename", "move") and args.destination:
         try:
             dest = Path(args.destination).expanduser()
-            if dest.exists():
+            if dest.exists() and args.conflict_strategy != "rename":
                 return RiskLevel.CONFIRMATION_REQUIRED
         except Exception:
             pass
@@ -128,12 +145,16 @@ async def _handle_manage_file(args: ManageFileArgs, ctx: ToolContext) -> ToolRes
         return ToolResult(success=True, verified=src.is_dir(), output=f"Created directory {src}.", data={"path": str(src)})
 
     if args.action == "create_file":
-        if src.exists() and not args.overwrite:
-            return ToolResult(
-                success=False,
-                verified=False,
-                output=f"File '{src}' already exists. Set overwrite=True (requires confirmation) to replace it.",
-            )
+        allow_overwrite = bool(args.overwrite or args.conflict_strategy == "overwrite")
+        if src.exists():
+            if args.conflict_strategy == "rename":
+                src = unique_conflict_safe_path(src)
+            elif not allow_overwrite:
+                return ToolResult(
+                    success=False,
+                    verified=False,
+                    output=f"File '{src}' already exists. Set overwrite=True (requires confirmation) or conflict_strategy='rename' to keep both.",
+                )
         src.parent.mkdir(parents=True, exist_ok=True)
         await asyncio.to_thread(src.write_text, args.content or "", encoding="utf-8")
         return ToolResult(success=True, verified=src.is_file(), output=f"Created file {src}.", data={"path": str(src)})
@@ -150,20 +171,24 @@ async def _handle_manage_file(args: ManageFileArgs, ctx: ToolContext) -> ToolRes
 
     if not src.exists():
         return ToolResult(success=False, verified=False, output=f"Source does not exist: {src}")
-    if dest.exists() and not args.overwrite:
-        return ToolResult(success=False, verified=False, output=f"Destination '{dest}' already exists.")
+    allow_overwrite = bool(args.overwrite or args.conflict_strategy == "overwrite")
+    if dest.exists():
+        if args.conflict_strategy == "rename":
+            dest = unique_conflict_safe_path(dest)
+        elif not allow_overwrite:
+            return ToolResult(success=False, verified=False, output=f"Destination '{dest}' already exists.")
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     if args.action == "copy":
         if src.is_dir():
-            await asyncio.to_thread(shutil.copytree, src, dest, dirs_exist_ok=args.overwrite)
+            await asyncio.to_thread(shutil.copytree, src, dest, dirs_exist_ok=allow_overwrite)
         else:
             await asyncio.to_thread(shutil.copy2, src, dest)
-        return ToolResult(success=True, verified=dest.exists(), output=f"Copied {src} to {dest}.", data={"destination": str(dest)})
+        return ToolResult(success=True, verified=dest.exists(), output=f"Copied {src} to {dest}.", data={"destination": str(dest), "path": str(dest)})
 
     if args.action in ("rename", "move"):
         await asyncio.to_thread(shutil.move, str(src), str(dest))
-        return ToolResult(success=True, verified=dest.exists(), output=f"Moved {src} to {dest}.", data={"destination": str(dest)})
+        return ToolResult(success=True, verified=dest.exists(), output=f"Moved {src} to {dest}.", data={"destination": str(dest), "path": str(dest)})
 
     return ToolResult(success=False, verified=False, output="Unsupported file action.")
 
@@ -174,11 +199,21 @@ async def _handle_organize_downloads(args: OrganizeDownloadsArgs, ctx: ToolConte
         authorized_roots=ctx.authorized_roots,
         must_exist=True,
     )
+    ext_filter: Optional[set[str]] = None
+    if args.extensions_filter:
+        ext_filter = {
+            (e.lower() if e.startswith(".") else f".{e.lower()}")
+            for e in args.extensions_filter
+            if e and e.strip()
+        }
+
     moves: List[Dict[str, str]] = []
-    for item in target.iterdir():
-        if item.is_dir() or item.name.startswith(".") or is_sensitive_path(item):
+    for item in sorted(target.iterdir(), key=lambda p: p.name.lower()):
+        if item.is_dir() or item.is_symlink() or item.name.startswith(".") or is_sensitive_path(item):
             continue
         ext = item.suffix.lower()
+        if ext_filter is not None and ext not in ext_filter:
+            continue
         category = "Other"
         for cat, exts in DOWNLOAD_CATEGORIES.items():
             if ext in exts:
@@ -186,27 +221,49 @@ async def _handle_organize_downloads(args: OrganizeDownloadsArgs, ctx: ToolConte
                 break
         dest_dir = target / category
         dest_file = dest_dir / item.name
-        moves.append({"src": str(item), "dest": str(dest_file), "category": category})
-
-    if args.dry_run:
-        return ToolResult(
-            success=True,
-            output=f"Dry run: {len(moves)} file(s) would be organized in {target}.",
-            data={"planned_moves": moves, "count": len(moves)},
+        conflict = dest_file.exists()
+        if conflict and args.conflict_safe_rename:
+            dest_file = unique_conflict_safe_path(dest_file)
+        moves.append(
+            {
+                "src": str(item),
+                "dest": str(dest_file),
+                "name": item.name,
+                "category": category,
+                "conflict_renamed": str(bool(conflict and args.conflict_safe_rename)),
+            }
         )
 
-    moved = 0
+    if args.dry_run:
+        preview_items = ", ".join(f"{m['name']} -> {m['category']}/" for m in moves[:12])
+        suffix = f" (+{len(moves) - 12} more)" if len(moves) > 12 else ""
+        return ToolResult(
+            success=True,
+            output=(
+                f"Dry-run preview: {len(moves)} file(s) planned to organize in {target}"
+                + (f": {preview_items}{suffix}" if moves else ".")
+            ),
+            data={"planned_moves": moves, "count": len(moves), "directory": str(target)},
+        )
+
+    moved_details: List[Dict[str, str]] = []
     for m in moves:
         dest = Path(m["dest"])
         dest.parent.mkdir(parents=True, exist_ok=True)
-        if not dest.exists():
-            await asyncio.to_thread(shutil.move, m["src"], str(dest))
-            moved += 1
+        if dest.exists():
+            if args.conflict_safe_rename:
+                dest = unique_conflict_safe_path(dest)
+            else:
+                continue
+        await asyncio.to_thread(shutil.move, m["src"], str(dest))
+        if dest.exists():
+            moved_details.append({"src": m["src"], "dest": str(dest), "category": m["category"]})
+
     return ToolResult(
         success=True,
         verified=True,
-        output=f"Organized {moved} file(s) in {target} by file type.",
-        data={"moved_count": moved},
+        output=f"Organized {len(moved_details)} file(s) in {target} by file type (conflicts handled safely without overwriting).",
+        data={"moved_count": len(moved_details), "moved": moved_details, "directory": str(target)},
     )
 
 

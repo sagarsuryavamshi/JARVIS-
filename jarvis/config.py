@@ -136,12 +136,15 @@ class Settings(BaseSettings):
     memory_dedup_threshold: float = Field(default=0.90, ge=0.5, le=0.99)
     memory_summarize_after_messages: int = Field(default=16, ge=6, le=100)
 
-    # Phase 6: Autonomous Agent Intelligence & Multi-Step Execution
+    # Phase 6 / 11.1: Autonomous Agent & Advanced Task Planning
     autonomy_mode: Literal["assisted", "intelligent", "autonomous"] = "intelligent"
     agent_db_path: str = "data/agent_tasks.db"
-    agent_max_steps: int = Field(default=8, ge=1, le=20)
-    agent_max_tool_calls: int = Field(default=12, ge=1, le=30)
+    agent_max_steps: int = Field(default=10, ge=1, le=20)
+    agent_max_tool_calls: int = Field(default=14, ge=1, le=30)
     agent_max_replans: int = Field(default=2, ge=0, le=5)
+    agent_max_plan_repairs: int = Field(default=1, ge=0, le=3)
+    agent_max_concurrent_readonly: int = Field(default=3, ge=1, le=6)
+    agent_max_context_chars: int = Field(default=12000, ge=2000, le=40000)
     agent_step_timeout_seconds: float = Field(default=35.0, ge=5.0, le=180.0)
     agent_max_step_retries: int = Field(default=1, ge=0, le=3)
 

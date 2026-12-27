@@ -10,7 +10,7 @@ import os
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect, status
-from fastapi.responses import PlainTextResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 
 from pydantic import BaseModel, Field, ValidationError
 
@@ -782,6 +782,27 @@ async def get_agent_task(task_id: str, engine: JarvisEngine = Depends(get_engine
     return AgentOrchestrator.sanitize_task_for_api(task)
 
 
+@router.get("/desktop/conversations/{conversation_id}/tasks", tags=["desktop"])
+async def list_desktop_conversation_tasks(
+    conversation_id: str,
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Return sanitized task progress snapshots scoped to a conversation for UI reconnect restoration."""
+    _require_desktop_token(request)
+    bridge = getattr(request.app.state, "desktop_bridge", None)
+    if bridge is not None:
+        snaps = list(bridge._task_snapshots_by_conv.get(conversation_id, {}).values())
+        if snaps:
+            return {"conversation_id": conversation_id, "tasks": snaps}
+
+    persisted = await engine.agent.list_tasks(session_id=conversation_id, limit=6)
+    return {
+        "conversation_id": conversation_id,
+        "tasks": [t.to_progress_snapshot() for t in persisted],
+    }
+
+
 @router.get("/agent/tasks/{task_id}/stream", tags=["agent"])
 async def stream_agent_task(task_id: str, engine: JarvisEngine = Depends(get_engine)) -> StreamingResponse:
     """Stream real-time SSE progress events for a task (for Tauri UI / clients)."""
@@ -983,7 +1004,7 @@ async def _gather_settings_runtime(engine: JarvisEngine) -> Dict[str, Any]:
     return {
         "app_name": "JARVIS",
         "app_version": __version__,
-        "active_phase": "Phase 10.10 — Browser Intelligence, Optimization & Stabilization",
+        "active_phase": "Phase 11.4 — Cross-Application Workflows, Delegation & Planning",
         "platform": {
             "system": _plat.system(),
             "release": _plat.release(),
@@ -1505,6 +1526,7 @@ async def create_desktop_conversation(
         title=body.title or "New Chat",
         personality_id=pid,
     )
+    engine.invalidate_conversation_context(conv.id)
     await bridge.set_active_conversation(conv.id, temporary=False)
     return {"conversation": conv.to_dict()}
 
@@ -1558,6 +1580,7 @@ async def delete_desktop_conversation(
     _require_desktop_token(request)
     deleted, _att_ids = await engine.conversations.delete_conversation(conversation_id)
     await engine.sessions.delete_session(conversation_id)
+    engine.invalidate_conversation_context(conversation_id)
     removed_files = engine.attachments.cleanup_conversation(conversation_id)
     return {"deleted": deleted or removed_files > 0, "removed_attachments": removed_files}
 

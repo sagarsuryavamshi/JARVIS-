@@ -21,6 +21,8 @@ import type {
   PendingApproval,
   SearchSourceItem,
   SettingsRuntimeInfo,
+  TaskProgressEnvelopePayload,
+  TrackedTaskProgress,
   VisionAnalysisResult,
   VisionCameraFrameResult,
   VisionCameraInfo,
@@ -500,6 +502,11 @@ class DesktopBackendClient {
         }
         break;
       }
+      case "task_progress": {
+        const progressPayload = env.payload as unknown as TaskProgressEnvelopePayload;
+        store.applyTaskProgress(progressPayload);
+        break;
+      }
       case "tool_event": {
         const msg = String(env.payload.message || "");
         if (msg) {
@@ -792,6 +799,15 @@ class DesktopBackendClient {
     store.upsertConversationSummary(data.conversation);
     store.setConversationMessages(cid, data.messages);
     store.setActiveConversation(cid, false);
+    void this.fetchJson<{ tasks?: TrackedTaskProgress[] }>(
+      `/desktop/conversations/${encodeURIComponent(cid)}/tasks`
+    )
+      .then((res) => {
+        if (Array.isArray(res.tasks) && res.tasks.length > 0) {
+          useAssistantStore.getState().hydrateConversationTasks({ [cid]: res.tasks });
+        }
+      })
+      .catch(() => {});
     const shouldExpand = opts?.switchToChatMode ?? !this.floatingView;
     if (shouldExpand) {
       store.setInterfaceMode("chat");
@@ -969,13 +985,58 @@ class DesktopBackendClient {
     const store = useAssistantStore.getState();
     const pending = store.pendingApproval;
     if (!pending) return;
+    this.resolveTaskApproval(
+      pending.task_id ?? undefined,
+      pending.approval_id ?? undefined,
+      decision,
+      pending.session_id || store.activeConversationId
+    );
+  }
+
+  resolveTaskApproval(
+    taskId: string | null | undefined,
+    approvalId: string | null | undefined,
+    decision: "approve" | "deny",
+    sessionId?: string
+  ): void {
+    const store = useAssistantStore.getState();
+    if (!taskId && !approvalId) return;
+    const dedupKey = `${taskId || ""}:${approvalId || ""}`;
+    if (store.resolvingApprovalKeys[dedupKey]) return;
+
+    store.setApprovalResolving(dedupKey, true);
     this.sendEnvelope("resolve_approval", {
       decision,
-      approval_id: pending.approval_id,
-      task_id: pending.task_id,
-      session_id: pending.session_id || store.activeConversationId,
+      approval_id: approvalId || null,
+      task_id: taskId || null,
+      session_id: sessionId || store.activeConversationId,
     });
-    store.setPendingApproval(null);
+    if (
+      store.pendingApproval &&
+      (!approvalId || store.pendingApproval.approval_id === approvalId) &&
+      (!taskId || store.pendingApproval.task_id === taskId)
+    ) {
+      store.setPendingApproval(null);
+    }
+    window.setTimeout(() => {
+      useAssistantStore.getState().setApprovalResolving(dedupKey, false);
+    }, 1500);
+  }
+
+  cancelTask(taskId: string, conversationId?: string): void {
+    const store = useAssistantStore.getState();
+    const cid = conversationId || store.activeConversationId;
+    store.markTaskCancellingOptimistic(cid, taskId);
+    this.sendEnvelope(
+      "cancel_request",
+      {
+        request_id: `cancel-task-${taskId}`,
+        task_id: taskId,
+        session_id: cid,
+        conversation_id: cid,
+      },
+      `cancel-task-${taskId}`
+    );
   }
 
   acknowledgeError(): void {

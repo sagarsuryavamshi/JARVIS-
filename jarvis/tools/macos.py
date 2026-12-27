@@ -221,9 +221,9 @@ def _scan_macos_apps(*, include_spotlight: bool = False) -> List[InstalledApp]:
         _add(finder_path, 9)
 
     for root, prio, recurse_one_level in root_specs:
-        if not root.is_dir():
-            continue
         try:
+            if not root.is_dir():
+                continue
             entries = list(root.iterdir())
         except OSError:
             continue
@@ -399,6 +399,26 @@ def _is_app_running_native(app: Optional[InstalledApp], fallback_name: str) -> O
         return None
 
 
+def check_application_availability(app_name: str) -> Dict[str, Any]:
+    """Read-only check verifying if a macOS app is installed and currently running without launching it."""
+    raw = (app_name or "").strip().replace('"', "")
+    if not raw:
+        return {"installed": False, "running": False, "app_name": "", "bundle_id": "", "path": "", "suggestions": []}
+    resolved_app = resolve_macos_app(raw)
+    cleaned = resolved_app.name if resolved_app is not None else (_clean_app_query(raw) or raw)
+    installed = resolved_app is not None
+    running = bool(_is_app_running_native(resolved_app, cleaned)) if installed else False
+    suggestions = [] if installed else suggest_macos_apps(raw)
+    return {
+        "installed": installed,
+        "running": running,
+        "app_name": cleaned,
+        "bundle_id": resolved_app.bundle_id if resolved_app else "",
+        "path": str(resolved_app.path) if resolved_app else "",
+        "suggestions": suggestions,
+    }
+
+
 async def _run_exec(cmd: List[str], timeout: float = 15.0) -> subprocess.CompletedProcess:
     return await asyncio.to_thread(
         subprocess.run,
@@ -433,7 +453,7 @@ def _format_macos_perm_hint(stderr: str) -> str:
 
 
 class ManageAppArgs(BaseModel):
-    action: Literal["open", "close", "switch", "minimize", "list", "list_installed"]
+    action: Literal["open", "close", "switch", "minimize", "list", "list_installed", "check_available"]
     app_name: Optional[str] = Field(default=None, max_length=100)
 
 
@@ -523,7 +543,45 @@ async def _handle_manage_app(args: ManageAppArgs, ctx: ToolContext) -> ToolResul
     resolved_app = await asyncio.to_thread(resolve_macos_app, raw_name)
     app_name = resolved_app.name if resolved_app is not None else _clean_app_query(raw_name) or raw_name
 
+    if args.action == "check_available":
+        info = await asyncio.to_thread(check_application_availability, raw_name)
+        if not info["installed"]:
+            sug = f" Closest matches: {', '.join(info['suggestions'])}." if info["suggestions"] else ""
+            return ToolResult(
+                success=False,
+                verified=True,
+                output=f"Application '{raw_name}' is not installed on this Mac.{sug}",
+                error=f"{raw_name} not installed",
+                data=info,
+            )
+        status_txt = "installed and running" if info["running"] else "installed (not running)"
+        return ToolResult(
+            success=True,
+            verified=True,
+            output=f"{info['app_name']} is {status_txt}.",
+            data=info,
+        )
+
     if args.action == "open":
+        already_running = await asyncio.to_thread(_is_app_running_native, resolved_app, app_name)
+        if already_running is True and resolved_app is not None:
+            # Bring existing instance forward cleanly without launching duplicates or waiting 1.6s
+            if resolved_app.bundle_id:
+                await _run_exec(["open", "-b", resolved_app.bundle_id])
+            else:
+                await _run_exec(["open", str(resolved_app.path)])
+            return ToolResult(
+                success=True,
+                verified=True,
+                output=f"{app_name} is already open and ready.",
+                data={
+                    "app_name": app_name,
+                    "running": True,
+                    "already_running": True,
+                    "bundle_id": resolved_app.bundle_id,
+                    "path": str(resolved_app.path),
+                },
+            )
         if resolved_app is not None:
             res = await _run_exec(["open", str(resolved_app.path)])
             if res.returncode != 0 and resolved_app.bundle_id:
@@ -605,26 +663,70 @@ async def _handle_manage_app(args: ManageAppArgs, ctx: ToolContext) -> ToolResul
 
 async def _handle_open_item(args: OpenItemArgs, ctx: ToolContext) -> ToolResult:
     target = args.target.strip()
-    if "." in target and " " not in target and not target.startswith(("/", "~", "http://", "https://")):
+    m_pref = re.match(r"^(?:Created\s+file|Saved\s+(?:file|document|report)\s+(?:to|at))\s+(.+?)\.?$", target, re.IGNORECASE)
+    if m_pref:
+        target = m_pref.group(1).strip()
+
+    req_app_name = args.app_name.strip() if args.app_name else None
+    resolved_app: Optional[InstalledApp] = None
+    if req_app_name:
+        resolved_app = await asyncio.to_thread(resolve_macos_app, req_app_name)
+        if resolved_app is None:
+            sug = await asyncio.to_thread(suggest_macos_apps, req_app_name)
+            hint = f" Closest installed alternatives: {', '.join(sug)}." if sug else ""
+            return ToolResult(
+                success=False,
+                verified=False,
+                output=f"Application '{req_app_name}' is unavailable on this Mac.{hint}",
+                error=f"{req_app_name} unavailable",
+                data={"app_name": req_app_name, "suggestions": sug},
+            )
+
+    if "." in target and " " not in target and not target.startswith(("/", "~", "http://", "https://", "file://")):
         # Allow domain shorthands like "youtube.com" or "www.youtube.com"
         candidate_path = Path(os.path.expanduser(target))
         if not candidate_path.exists():
             target = f"https://{target}"
 
+    parsed = urllib.parse.urlsplit(target)
+    if parsed.scheme and parsed.scheme.lower() not in ("", "http", "https"):
+        raise BlockedActionError(f"Blocked unsupported URL scheme '{parsed.scheme}:' in open_item.")
+    if parsed.username or parsed.password:
+        raise BlockedActionError("URLs containing embedded credentials are blocked in open_item.")
+
     if target.startswith(("http://", "https://")):
-        cmd = ["open", "-a", args.app_name.strip(), target] if args.app_name else ["open", target]
+        cmd = (
+            (["open", "-b", resolved_app.bundle_id, target] if resolved_app.bundle_id else ["open", "-a", resolved_app.name, target])
+            if resolved_app is not None
+            else ["open", target]
+        )
         res = await _run_exec(cmd)
         if res.returncode != 0:
             return ToolResult(success=False, verified=False, output=res.stderr.strip(), error=res.stderr)
-        via = f" in {args.app_name.strip()}" if args.app_name else ""
-        return ToolResult(success=True, output=f"Opened URL{via}: {target}", data={"url": target, "app_name": args.app_name})
+        via = f" in {resolved_app.name}" if resolved_app is not None else ""
+        return ToolResult(
+            success=True,
+            verified=True,
+            output=f"Opened URL{via}: {target}",
+            data={"url": target, "app_name": resolved_app.name if resolved_app else None},
+        )
 
     resolved = validate_path(target, authorized_roots=ctx.authorized_roots, must_exist=True)
-    cmd = ["open", "-a", args.app_name.strip(), str(resolved)] if args.app_name else ["open", str(resolved)]
+    cmd = (
+        (["open", "-b", resolved_app.bundle_id, str(resolved)] if resolved_app.bundle_id else ["open", "-a", resolved_app.name, str(resolved)])
+        if resolved_app is not None
+        else ["open", str(resolved)]
+    )
     res = await _run_exec(cmd)
     if res.returncode != 0:
         return ToolResult(success=False, verified=False, output=res.stderr.strip(), error=res.stderr)
-    return ToolResult(success=True, output=f"Opened {resolved}.", data={"path": str(resolved)})
+    via = f" in {resolved_app.name}" if resolved_app is not None else ""
+    return ToolResult(
+        success=True,
+        verified=True,
+        output=f"Opened {resolved}{via}.",
+        data={"path": str(resolved), "app_name": resolved_app.name if resolved_app else None},
+    )
 
 
 def _get_display_brightness() -> Optional[int]:

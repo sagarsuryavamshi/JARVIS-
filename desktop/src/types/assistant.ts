@@ -7,6 +7,14 @@ export type OperationalState =
   | "thinking"
   | "speaking"
   | "executing"
+  | "planning"
+  | "researching"
+  | "analyzing"
+  | "generating"
+  | "recovering"
+  | "verifying"
+  | "cancelling"
+  | "cancelled"
   | "complete"
   | "approval"
   | "error"
@@ -16,6 +24,107 @@ export type OperationalState =
 export type ReducedMotionPreference = "auto" | "reduced" | "full";
 
 export type DashboardTab = "memory" | "vision" | "tasks";
+
+export type VerificationStatus =
+  | "verified"
+  | "partially_verified"
+  | "unverified"
+  | "failed"
+  | "not_applicable";
+
+export type TaskProgressState =
+  | "queued"
+  | "planning"
+  | "running"
+  | "waiting_for_approval"
+  | "waiting_for_clarification"
+  | "paused"
+  | "recovering"
+  | "verifying"
+  | "completed"
+  | "partially_completed"
+  | "failed"
+  | "cancelling"
+  | "cancelled";
+
+export type TaskActivityState =
+  | "planning"
+  | "researching"
+  | "analyzing"
+  | "generating"
+  | "executing"
+  | "recovering"
+  | "verifying"
+  | "cancelling"
+  | "approval"
+  | "complete"
+  | "error"
+  | "ready";
+
+export interface TaskStepProgress {
+  step_id: string;
+  title: string;
+  status: string;
+  verification_status: VerificationStatus;
+  activity: string;
+  error?: string | null;
+}
+
+export interface TaskResultReference {
+  type?: string;
+  label?: string;
+  path?: string;
+  url?: string;
+  verified?: boolean;
+  app?: string;
+}
+
+export interface TrackedTaskProgress {
+  task_id: string;
+  conversation_id: string;
+  title: string;
+  description: string;
+  category?: string;
+  complexity?: string;
+  state: TaskProgressState | string;
+  activity: TaskActivityState | string;
+  current_step_id?: string | null;
+  current_step?: string | null;
+  completed_steps: number;
+  total_steps: number;
+  known_total: boolean;
+  progress: number | null;
+  started_at?: string;
+  updated_at?: string;
+  completed_at?: string | null;
+  cancellable: boolean;
+  cancelling?: boolean;
+  verification_status: VerificationStatus;
+  verification_summary?: string;
+  error?: string | null;
+  result_references: TaskResultReference[];
+  event_seq: number;
+  eligible: boolean;
+  steps: TaskStepProgress[];
+  pending_approval?: PendingApproval | null;
+  last_message?: string;
+  client_received_at_ms?: number;
+}
+
+export interface TaskProgressEnvelopePayload {
+  event_id?: string;
+  event?: string;
+  legacy_event?: string;
+  seq?: number;
+  task_id: string;
+  conversation_id?: string;
+  session_id?: string;
+  activity?: string;
+  verification_status?: VerificationStatus;
+  message?: string;
+  step_id?: string | null;
+  task?: TrackedTaskProgress | null;
+}
 
 export interface PendingApproval {
   approval_id?: string | null;

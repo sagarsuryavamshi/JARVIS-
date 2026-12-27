@@ -1,5 +1,6 @@
 import { Suspense, lazy, useState, type RefObject } from "react";
 import { BrandLogo } from "./BrandLogo";
+import { isBusyOperationalState } from "../services/taskProgressReducer";
 import type {
   ChatMessage,
   InterfaceMode,
@@ -81,6 +82,7 @@ interface AssistantCoreProps {
   taskProgress?: number | null;
   liveSubtitle?: ChatMessage | null;
   pendingApproval?: PendingApproval | null;
+  showPendingApproval?: boolean;
   onResolveApproval?: (decision: "approve" | "deny") => void;
   error?: string | null;
   onClearError?: () => void;
@@ -97,6 +99,14 @@ const STATE_LABELS: Record<OperationalState, string> = {
   thinking: "Thinking",
   speaking: "Speaking",
   executing: "Executing",
+  planning: "Planning",
+  researching: "Researching",
+  analyzing: "Analyzing",
+  generating: "Generating",
+  recovering: "Recovering",
+  verifying: "Verifying",
+  cancelling: "Cancelling",
+  cancelled: "Cancelled",
   complete: "Complete",
   approval: "Approval Required",
   error: "Error",
@@ -116,6 +126,7 @@ export function AssistantCore({
   taskProgress = null,
   liveSubtitle = null,
   pendingApproval,
+  showPendingApproval = true,
   onResolveApproval,
   error,
   onClearError,
@@ -125,8 +136,9 @@ export function AssistantCore({
   showFallbackOrb = false,
 }: AssistantCoreProps) {
   const isFriday = personalityId.toLowerCase() === "friday";
-  const isActive =
-    state === "listening" || state === "thinking" || state === "speaking" || state === "executing";
+  const isActive = isBusyOperationalState(state);
+  const isTaskBusy =
+    isActive && state !== "listening" && state !== "thinking" && state !== "speaking";
   const isOffline = state === "disconnected" || state === "connecting";
   const isChatMode = interfaceMode === "chat";
 
@@ -215,14 +227,14 @@ export function AssistantCore({
           <span className="text-[11px] tracking-[0.26em] uppercase text-neutral-300/90 font-medium">
             {statusText}
           </span>
-          {state === "executing" && typeof taskProgress === "number" && Number.isFinite(taskProgress) && (
+          {isTaskBusy && typeof taskProgress === "number" && Number.isFinite(taskProgress) && (
             <span className="text-[11px] text-neutral-400 tabular-nums">
               {Math.round(taskProgress * 100)}%
             </span>
           )}
         </div>
 
-        {activeTool && (state === "executing" || state === "speaking") && (
+        {activeTool && (isTaskBusy || state === "speaking") && (
           <span className="text-xs text-neutral-400 max-w-sm truncate">{activeTool}</span>
         )}
 
@@ -232,7 +244,7 @@ export function AssistantCore({
           </p>
         )}
 
-        {pendingApproval && onResolveApproval && (
+        {showPendingApproval && pendingApproval && onResolveApproval && (
           <div className="mt-1 flex flex-col items-center gap-2 rounded-2xl bg-neutral-950/90 border border-amber-500/40 px-4 py-2.5 backdrop-blur-md max-w-md">
             <span className="text-xs text-amber-200/95 text-center leading-snug">
               {pendingApproval.summary}

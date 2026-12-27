@@ -13,6 +13,7 @@ import {
 import { buildSkyPropsFromSettings } from "../theme/skyConfigBuilder";
 import { applyThemeToDocument, type ThemeId } from "../theme/themeEngine";
 import { backendClient } from "../services/backendClient";
+import { isBusyOperationalState, mapOperationalToOrbState } from "../services/taskProgressReducer";
 import { useAssistantStore } from "../stores/assistantStore";
 import { useWindowVisibility } from "../hooks/useWindowVisibility";
 import type { FullAppSettings } from "../types/assistant";
@@ -89,7 +90,7 @@ export function FloatingApp() {
   const { connected } = useBackend();
   const { personality, switchPersonality } = usePersonality();
   const { mic, subscribeAudioLevels, toggleMic } = useAudioState();
-  const { messages, isStreaming, newConversation } = useConversation();
+  const { messages, activeTask, isStreaming, newConversation } = useConversation();
   const windowVisible = useWindowVisibility();
   const previewSettings = useAssistantStore((s) => s.previewSettings);
   const appSettings = useAssistantStore((s) => s.appSettings);
@@ -432,7 +433,7 @@ export function FloatingApp() {
   }, [messages, appMode, quickChatOpen, prefs.responseBubblesEnabled]);
 
   useEffect(() => {
-    const busy = isStreaming || operationalState === "thinking" || operationalState === "executing";
+    const busy = isStreaming || isBusyOperationalState(operationalState);
     if (!prevBusyRef.current && busy) {
       setBubble(null);
     }
@@ -554,17 +555,13 @@ export function FloatingApp() {
 
   const isFriday = personality.id.toLowerCase() === "friday";
   const skyPersonality: Personality = isFriday ? "friday" : "jarvis";
-  const skyState: OrbState =
-    operationalState === "connecting" || operationalState === "disconnected"
-      ? "offline"
-      : operationalState;
+  const skyState: OrbState = mapOperationalToOrbState(operationalState);
   const reducedProp =
     reducedMotionPref === "auto" ? undefined : reducedMotionPref === "reduced";
-  const isVoiceOrBusy =
-    operationalState === "listening" ||
-    operationalState === "thinking" ||
-    operationalState === "speaking" ||
-    operationalState === "executing";
+  const isVoiceOrBusy = isBusyOperationalState(operationalState);
+  const skyExecuting =
+    taskRunning ||
+    (isVoiceOrBusy && skyState !== "listening" && skyState !== "speaking" && skyState !== "thinking");
 
   const orbOpacity =
     hovered || quickChatOpen || contextMenuOpen || isVoiceOrBusy
@@ -680,8 +677,8 @@ export function FloatingApp() {
           personality={skyPersonality}
           state={skyState}
           docked={false}
-          executing={taskRunning}
-          progress={taskRunning || skyState === "executing" ? taskProgress : null}
+          executing={skyExecuting}
+          progress={skyExecuting ? taskProgress : null}
           visible={shouldRenderSky}
           stars={false}
           transparent={true}
@@ -720,7 +717,7 @@ export function FloatingApp() {
         }`}
       >
         <div ref={orbAnchorRef} className="absolute inset-0 pointer-events-none" />
-        {(taskRunning || skyState === "approval") && !quickChatOpen && !contextMenuOpen && (
+        {(skyExecuting || skyState === "approval") && !quickChatOpen && !contextMenuOpen && (
           <button
             type="button"
             onClick={(e) => {
@@ -730,10 +727,10 @@ export function FloatingApp() {
             title={
               skyState === "approval"
                 ? "Approval required — click to open Live Agent Activity"
-                : "Task running — click to view active tasks"
+                : activeTask?.title || "Task running — click to view active tasks"
             }
             className={`absolute top-1.5 right-1.5 z-20 flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9px] font-medium border shadow-md backdrop-blur-md cursor-pointer ${
-              skyState === "approval"
+              skyState === "approval" || skyState === "recovering"
                 ? "bg-amber-500/85 border-amber-300 text-black"
                 : isFriday
                 ? "bg-pink-500/80 border-pink-300 text-white"
@@ -741,7 +738,15 @@ export function FloatingApp() {
             }`}
           >
             <span className="h-1.5 w-1.5 rounded-full bg-current animate-pulse" />
-            {skyState === "approval" ? "!" : "Task"}
+            {skyState === "approval"
+              ? "!"
+              : skyState === "recovering"
+              ? "Recovering"
+              : skyState === "verifying"
+              ? "Verifying"
+              : skyState === "planning"
+              ? "Planning"
+              : "Task"}
           </button>
         )}
       </div>

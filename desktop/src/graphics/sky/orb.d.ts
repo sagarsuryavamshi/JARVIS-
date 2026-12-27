@@ -1,6 +1,24 @@
 import type { AudioMetrics } from '../../types/assistant'
 export type Personality = 'jarvis' | 'friday'
-export type OrbState = 'ready' | 'listening' | 'thinking' | 'speaking' | 'executing' | 'complete' | 'muted' | 'error' | 'offline' | 'approval'
+export type OrbState =
+  | 'ready'
+  | 'listening'
+  | 'thinking'
+  | 'speaking'
+  | 'executing'
+  | 'planning'
+  | 'researching'
+  | 'analyzing'
+  | 'generating'
+  | 'recovering'
+  | 'verifying'
+  | 'cancelling'
+  | 'cancelled'
+  | 'complete'
+  | 'muted'
+  | 'error'
+  | 'offline'
+  | 'approval'
 
 export interface OrbVisualColors {
   jarvisPrimary?: [number, number, number]

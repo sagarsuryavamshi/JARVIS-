@@ -1,5 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { create } from "zustand";
+import {
+  applyTaskProgressEvent,
+  isBusyOperationalState,
+  mergeConversationTaskSnapshots,
+} from "../services/taskProgressReducer";
 import { applyThemeToDocument, isLightThemeId, type ResolvedThemeId } from "../theme/themeEngine";
 import type {
   AgentToolEvent,
@@ -20,6 +25,8 @@ import type {
   SearchSourceItem,
   SettingsCategoryId,
   SettingsRuntimeInfo,
+  TaskProgressEnvelopePayload,
+  TrackedTaskProgress,
 } from "../types/assistant";
 
 const STARS_STORAGE_KEY = "jarvis.desktop.stars";
@@ -108,6 +115,10 @@ interface AssistantStoreState {
   activeDashboard: DashboardTab | null;
   agentEvents: AgentToolEvent[];
   agentTasksVersion: number;
+  tasksByConversation: Record<string, TrackedTaskProgress[]>;
+  seenTaskEventIds: string[];
+  seenTaskSeqs: Record<string, number>;
+  resolvingApprovalKeys: Record<string, boolean>;
   activeConversationId: string;
   activeConversationTemporary: boolean;
   sessionId: string;
@@ -155,6 +166,15 @@ interface AssistantStoreState {
   addAgentEvent: (ev: AgentToolEvent) => void;
   clearAgentEvents: () => void;
   bumpAgentTasksVersion: () => void;
+  applyTaskProgress: (payload: TaskProgressEnvelopePayload) => void;
+  hydrateConversationTasks: (
+    snapshotsByConv: Record<
+      string,
+      Record<string, TrackedTaskProgress> | TrackedTaskProgress[]
+    >
+  ) => void;
+  setApprovalResolving: (key: string, busy: boolean) => void;
+  markTaskCancellingOptimistic: (conversationId: string, taskId: string) => void;
   setConversationOpen: (open: boolean) => void;
   setStarsEnabled: (enabled: boolean) => void;
   setReducedMotionPref: (pref: ReducedMotionPreference) => void;
@@ -238,6 +258,10 @@ export const useAssistantStore = create<AssistantStoreState>((set) => ({
   activeDashboard: null,
   agentEvents: [],
   agentTasksVersion: 0,
+  tasksByConversation: {},
+  seenTaskEventIds: [],
+  seenTaskSeqs: {},
+  resolvingApprovalKeys: {},
   activeConversationId: "desktop",
   activeConversationTemporary: false,
   sessionId: "desktop",
@@ -351,6 +375,64 @@ export const useAssistantStore = create<AssistantStoreState>((set) => ({
   clearAgentEvents: () => set({ agentEvents: [] }),
   bumpAgentTasksVersion: () =>
     set((prev) => ({ agentTasksVersion: prev.agentTasksVersion + 1 })),
+  applyTaskProgress: (payload) =>
+    set((prev) => {
+      const next = applyTaskProgressEvent(
+        prev.tasksByConversation,
+        prev.seenTaskEventIds,
+        prev.seenTaskSeqs,
+        payload
+      );
+      if (!next.changed) return prev;
+      return {
+        tasksByConversation: next.tasksByConversation,
+        seenTaskEventIds: next.seenEventIds,
+        seenTaskSeqs: next.seenSeqByTask,
+        agentTasksVersion: prev.agentTasksVersion + 1,
+      };
+    }),
+  hydrateConversationTasks: (snapshotsByConv) =>
+    set((prev) => {
+      const next = mergeConversationTaskSnapshots(
+        prev.tasksByConversation,
+        prev.seenTaskSeqs,
+        snapshotsByConv
+      );
+      return {
+        tasksByConversation: next.tasksByConversation,
+        seenTaskSeqs: next.seenSeqByTask,
+      };
+    }),
+  setApprovalResolving: (key, busy) =>
+    set((prev) => {
+      const next = { ...prev.resolvingApprovalKeys };
+      if (busy) next[key] = true;
+      else delete next[key];
+      return { resolvingApprovalKeys: next };
+    }),
+  markTaskCancellingOptimistic: (conversationId, taskId) =>
+    set((prev) => {
+      const list = prev.tasksByConversation[conversationId] || [];
+      if (!list.length) return prev;
+      const updated = list.map((t) =>
+        t.task_id === taskId && !["completed", "partially_completed", "failed", "cancelled"].includes(String(t.state).toLowerCase())
+          ? {
+              ...t,
+              state: "cancelling",
+              activity: "cancelling",
+              cancellable: false,
+              cancelling: true,
+              last_message: "Stopping task...",
+            }
+          : t
+      );
+      return {
+        tasksByConversation: {
+          ...prev.tasksByConversation,
+          [conversationId]: updated,
+        },
+      };
+    }),
   setConversationOpen: (open) =>
     set({ conversationOpen: open, interfaceMode: open ? "chat" : "immersive" }),
   setStarsEnabled: (starsEnabled) => {
@@ -512,7 +594,7 @@ export const useAssistantStore = create<AssistantStoreState>((set) => ({
       const taskRunning =
         typeof payload.task_running === "boolean"
           ? payload.task_running
-          : nextState === "executing" || Boolean(payload.active_task_id);
+          : isBusyOperationalState(nextState) || Boolean(payload.active_task_id);
       const taskProgress =
         payload.task_progress !== undefined
           ? (typeof payload.task_progress === "number" ? payload.task_progress : null)
@@ -521,6 +603,30 @@ export const useAssistantStore = create<AssistantStoreState>((set) => ({
         payload.pending_approval !== undefined
           ? (payload.pending_approval as PendingApproval | null)
           : prev.pendingApproval;
+      const rawAllTasks = payload.all_conversation_tasks as
+        | Record<string, Record<string, TrackedTaskProgress> | TrackedTaskProgress[]>
+        | undefined;
+      const rawActiveTasks = payload.conversation_tasks as
+        | Record<string, TrackedTaskProgress>
+        | TrackedTaskProgress[]
+        | undefined;
+      const snapSession =
+        typeof payload.session_id === "string" && payload.session_id.trim()
+          ? payload.session_id.trim()
+          : prev.activeConversationId;
+      let nextTasksByConv = prev.tasksByConversation;
+      let nextTaskSeqs = prev.seenTaskSeqs;
+      if (rawAllTasks && typeof rawAllTasks === "object") {
+        const merged = mergeConversationTaskSnapshots(nextTasksByConv, nextTaskSeqs, rawAllTasks);
+        nextTasksByConv = merged.tasksByConversation;
+        nextTaskSeqs = merged.seenSeqByTask;
+      } else if (rawActiveTasks && typeof rawActiveTasks === "object") {
+        const merged = mergeConversationTaskSnapshots(nextTasksByConv, nextTaskSeqs, {
+          [snapSession]: rawActiveTasks,
+        });
+        nextTasksByConv = merged.tasksByConversation;
+        nextTaskSeqs = merged.seenSeqByTask;
+      }
       const speakingMessageId =
         payload.speaking_message_id !== undefined
           ? (payload.speaking_message_id as string | null)
@@ -588,6 +694,8 @@ export const useAssistantStore = create<AssistantStoreState>((set) => ({
         resolvedTheme,
         interfaceMode,
         initialInterfaceModeApplied,
+        tasksByConversation: nextTasksByConv,
+        seenTaskSeqs: nextTaskSeqs,
       };
     }),
 

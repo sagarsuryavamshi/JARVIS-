@@ -16,6 +16,7 @@ import { BrandLogo } from "../components/BrandLogo";
 import { ChatInputBar } from "../components/ChatInputBar";
 import { ConversationPanel } from "../components/ConversationPanel";
 import { ConversationSidebar } from "../components/ConversationSidebar";
+import { TaskProgressCard } from "../components/TaskProgressCard";
 import { TopBar } from "../components/TopBar";
 import { WinterForegroundSnowballs, WinterSnowfallOverlay } from "../components/WinterSnowEffect";
 import { initFloatingStoreSync, isTauriEnv, useFloatingStore } from "../floating/floatingStore";
@@ -30,6 +31,7 @@ import {
 } from "../hooks/useAssistant";
 import { useWindowVisibility } from "../hooks/useWindowVisibility";
 import { backendClient } from "../services/backendClient";
+import { isBusyOperationalState, mapOperationalToOrbState } from "../services/taskProgressReducer";
 import { useAssistantStore } from "../stores/assistantStore";
 import { buildSkyPropsFromSettings } from "../theme/skyConfigBuilder";
 import { applyThemeToDocument } from "../theme/themeEngine";
@@ -97,7 +99,10 @@ export function MainLayout() {
     setSettingsOpen,
     starsEnabled,
     reducedMotionPref,
+    resolvingApprovalKeys,
     resolveApproval,
+    resolveTaskApproval,
+    cancelTask,
     clearError,
   } = useAssistant();
   const { retryConnection } = useBackend();
@@ -105,6 +110,7 @@ export function MainLayout() {
   const { mic, subscribeAudioLevels } = useAudioState();
   const {
     messages,
+    activeTask,
     activeConversationTemporary,
     isStreaming,
     cancelRequest,
@@ -312,10 +318,13 @@ export function MainLayout() {
     personality.id.toLowerCase() === "friday" ? "friday" : "jarvis";
 
   const effectiveOpState = previewOrbState || operationalState;
-  const skyState: OrbState =
-    effectiveOpState === "connecting" || effectiveOpState === "disconnected"
-      ? "offline"
-      : effectiveOpState;
+  const skyState: OrbState = mapOperationalToOrbState(effectiveOpState);
+  const skyExecuting =
+    taskRunning ||
+    (isBusyOperationalState(skyState) &&
+      skyState !== "listening" &&
+      skyState !== "speaking" &&
+      skyState !== "thinking");
 
   const skyCustom = useMemo(
     () => buildSkyPropsFromSettings(previewSettings || appSettings, resolvedTheme, personality.id),
@@ -424,8 +433,8 @@ export function MainLayout() {
               personality={skyPersonality}
               state={skyState}
               docked={interfaceMode === "chat"}
-              executing={taskRunning}
-              progress={taskRunning || skyState === "executing" ? taskProgress : null}
+              executing={skyExecuting}
+              progress={skyExecuting ? taskProgress : null}
               visible={
                 appMode === "desktop" &&
                 (windowVisible || appSettings?.performance.pause_when_hidden === false)
@@ -487,6 +496,7 @@ export function MainLayout() {
               taskProgress={taskProgress}
               liveSubtitle={liveSubtitle}
               pendingApproval={pendingApproval}
+              showPendingApproval={!(interfaceMode === "chat" && messages.length > 0 && Boolean(activeTask?.pending_approval))}
               onResolveApproval={resolveApproval}
               error={error}
               onClearError={clearError}
@@ -497,6 +507,22 @@ export function MainLayout() {
             />
 
             <ConversationPanel />
+
+            {(interfaceMode === "immersive" || isCenteredEmptyChat) && activeTask && (
+              <div className="w-full max-w-2xl mx-auto px-4 pb-2">
+                <TaskProgressCard
+                  task={activeTask}
+                  compact
+                  resolvingApprovalKeys={resolvingApprovalKeys}
+                  onCancel={(tid, cid) => cancelTask(tid, cid)}
+                  onResolveApproval={(tid, aid, dec, cid) =>
+                    resolveTaskApproval(tid, aid, dec, cid)
+                  }
+                  onOpenUrl={(url) => void backendClient.openManagedBrowserUrl(url, true)}
+                  onRevealPath={(path) => void backendClient.revealInFinder(path)}
+                />
+              </div>
+            )}
           </section>
 
           {isCenteredEmptyChat && (

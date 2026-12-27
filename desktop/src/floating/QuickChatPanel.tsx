@@ -27,6 +27,7 @@ import {
 } from "lucide-react";
 import { BrandLogo } from "../components/BrandLogo";
 import { SearchSourcesList } from "../components/SearchSourcesList";
+import { TaskProgressCard } from "../components/TaskProgressCard";
 import {
   clearFloatingBlurSuppression,
   isTauriEnv,
@@ -39,6 +40,8 @@ import {
   useConversation,
   usePersonality,
 } from "../hooks/useAssistant";
+import { backendClient } from "../services/backendClient";
+import { isBusyOperationalState } from "../services/taskProgressReducer";
 import { useAssistantStore } from "../stores/assistantStore";
 import { isLightThemeId } from "../theme/themeEngine";
 
@@ -80,7 +83,13 @@ export function QuickChatPanel({
   const { mic, toggleMic } = useAudioState();
   const [voicePending, setVoicePending] = useState(false);
   const voiceCooldownRef = useRef(0);
-  const { activeTool, operationalState } = useAssistant();
+  const {
+    activeTool,
+    operationalState,
+    resolvingApprovalKeys,
+    cancelTask,
+    resolveTaskApproval,
+  } = useAssistant();
   const resolvedTheme = useAssistantStore((s) => s.resolvedTheme);
   const appSettings = useAssistantStore((s) => s.appSettings);
   const previewSettings = useAssistantStore((s) => s.previewSettings);
@@ -106,6 +115,7 @@ export function QuickChatPanel({
     activeConversationTemporary,
     conversations,
     messages,
+    activeTask,
     isStreaming,
     draft,
     setDraft,
@@ -660,13 +670,32 @@ export function QuickChatPanel({
               })
             )}
 
-            {(activeTool || operationalState === "executing") && (
+            {(activeTool ||
+              (isBusyOperationalState(operationalState) &&
+                !["listening", "speaking", "thinking"].includes(operationalState))) &&
+              !activeTask && (
               <div className="text-[11px] text-neutral-400 flex items-center gap-1.5 pt-1">
                 <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" />
-                <span className="truncate">{activeTool || "Executing…"}</span>
+                <span className="truncate">{activeTool || "Working…"}</span>
               </div>
             )}
           </div>
+
+          {activeTask && (
+            <div className="px-3 pb-2 shrink-0">
+              <TaskProgressCard
+                task={activeTask}
+                compact
+                resolvingApprovalKeys={resolvingApprovalKeys}
+                onCancel={(tid, cid) => cancelTask(tid, cid)}
+                onResolveApproval={(tid, aid, dec, cid) =>
+                  resolveTaskApproval(tid, aid, dec, cid)
+                }
+                onOpenUrl={(url) => void backendClient.openManagedBrowserUrl(url, true)}
+                onRevealPath={(path) => void backendClient.revealInFinder(path)}
+              />
+            </div>
+          )}
 
           {/* Input composer */}
           <div

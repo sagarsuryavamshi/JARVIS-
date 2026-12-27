@@ -10,7 +10,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Sequence, Tuple
 
 from jarvis.agent import (
     AgentOrchestrator,
@@ -18,10 +18,16 @@ from jarvis.agent import (
     AgentTaskState,
     AgentTaskStore,
     AutonomyMode,
-    should_use_agent,
+    classify_task_request,
 )
 from jarvis.config import Settings
 from jarvis.core.attachments import AttachmentManager
+from jarvis.core.context import (
+    ConversationContextManager,
+    LayeredContextBundle,
+    ReferenceResolution,
+    is_fast_greeting,
+)
 from jarvis.core.conversations import ConversationStore
 from jarvis.core.identity import AssistantIdentity, IdentityManager
 from jarvis.core.preferences import AppSettings, DesktopSettingsStore, sync_launch_at_login
@@ -588,6 +594,7 @@ class JarvisEngine:
         self.download_locator = DownloadLocatorService()
         self.file_downloader = SafeFileDownloader(max_size_mb=50)
         self._document_context: OrderedDict[str, ConversationDocumentContext] = OrderedDict()
+        self.context_manager = ConversationContextManager(authorized_roots=self.tools.authorized_roots)
         self._last_browser_idle_check: float = 0.0
         self.agent = agent_orchestrator or AgentOrchestrator(
             ollama=self.ollama,
@@ -598,6 +605,9 @@ class JarvisEngine:
             max_steps=settings.agent_max_steps,
             max_tool_calls=settings.agent_max_tool_calls,
             max_replans=settings.agent_max_replans,
+            max_plan_repairs=settings.agent_max_plan_repairs,
+            max_concurrent_readonly=settings.agent_max_concurrent_readonly,
+            max_context_chars=settings.agent_max_context_chars,
             step_timeout_seconds=settings.agent_step_timeout_seconds,
             max_step_retries=settings.agent_max_step_retries,
         )
@@ -902,6 +912,7 @@ class JarvisEngine:
         self._tab_context.clear()
         self._research_context.clear()
         self._document_context.clear()
+        self.context_manager._states.clear()
         try:
             await self.web_search.clear_cache()
             await self.web_reader.clear_cache()
@@ -919,6 +930,163 @@ class JarvisEngine:
         await shutdown_browser_manager()
         await self.timers.shutdown()
         await self.ollama.close()
+
+    def invalidate_conversation_context(self, conversation_id: str) -> None:
+        """Evict all cached per-conversation entities, summaries, and temporary contexts (Deleted/New Chat)."""
+        cid = (conversation_id or "").strip()
+        if not cid:
+            return
+        self.context_manager.invalidate_conversation(cid)
+        self._search_context.pop(cid, None)
+        self._webpage_context.pop(cid, None)
+        self._tab_context.pop(cid, None)
+        self._research_context.pop(cid, None)
+        self._document_context.pop(cid, None)
+
+    async def hydrate_conversation_context(
+        self,
+        conversation_id: str,
+        messages: Sequence[Dict[str, Any]],
+        *,
+        force_rehydrate: bool = False,
+    ) -> None:
+        """Restore both SessionManager history and tracked conversation artifacts for a selected chat."""
+        cid = (conversation_id or "desktop").strip()
+        turns = [
+            {"role": str(m["role"]), "content": str(m["content"])}
+            for m in messages
+            if m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str)
+        ]
+        await self.sessions.hydrate_session(cid, turns)
+        if force_rehydrate or self.context_manager.get_state(cid, create=False) is None:
+            self.context_manager.hydrate_from_history(cid, list(messages))
+
+    async def _find_recent_conversation_task(self, session_id: str) -> Optional[AgentTask]:
+        active = await self.agent.get_active_task(session_id=session_id)
+        if active is not None:
+            return active
+        tasks = await self.agent.list_tasks(session_id=session_id, limit=5)
+        return tasks[0] if tasks else None
+
+    async def _handle_task_continuation_turn(
+        self,
+        *,
+        session: Session,
+        resolution: ReferenceResolution,
+        identity: AssistantIdentity,
+    ) -> Optional[str]:
+        """Handle 'continue', 'resume previous task', or 'what is remaining?' cleanly without repeating completed work."""
+        if not resolution.target_task_id:
+            return None
+        task = await self.agent.get_task(resolution.target_task_id)
+        if task is None or task.session_id != session.session_id:
+            return None
+
+        if resolution.task_action == "status":
+            if not task.plan or not task.plan.steps:
+                return f"Task '{task.objective}' is currently {task.state.value.lower()}."
+            done = [s.title for s in task.plan.steps if s.status.value == "COMPLETED"]
+            rem = [s.title for s in task.plan.steps if s.status.value in ("PENDING", "READY", "FAILED", "WAITING_FOR_APPROVAL")]
+            parts = [f"Task: {task.objective} ({task.state.value.lower()})"]
+            if done:
+                parts.append("Completed so far: " + ", ".join(done))
+            if rem:
+                parts.append("Remaining: " + ", ".join(rem))
+            return "\n".join(parts)
+
+        if task.state == AgentTaskState.WAITING_FOR_APPROVAL:
+            aid = task.pending_approval_id or ""
+            return (
+                f"Confirmation is still required before continuing '{task.objective}', "
+                f"{identity.address_user_as}. Say 'approve' or confirm ID {aid} to proceed."
+            )
+        if task.state == AgentTaskState.PAUSED:
+            resumed = await self.agent.resume_task(task.task_id, personality_id=self.active_personality.id)
+            return self._format_agent_reply(resumed, identity.address_user_as)
+        if task.state in (AgentTaskState.PARTIALLY_COMPLETED, AgentTaskState.FAILED):
+            if task.plan is None:
+                return (
+                    f"The previous checkpoint for '{task.objective}' did not preserve an execution plan. "
+                    "Please restate what you'd like me to do next."
+                )
+            retried = await self.agent.retry_task(task.task_id, personality_id=self.active_personality.id)
+            return self._format_agent_reply(retried, identity.address_user_as)
+        return None
+
+    async def _build_layered_prompt_and_messages(
+        self,
+        *,
+        session: Session,
+        identity: AssistantIdentity,
+        user_text: str,
+        resolution: Optional[ReferenceResolution],
+        modality: str,
+    ) -> Tuple[str, List[Dict[str, str]], LayeredContextBundle]:
+        """Build token-budgeted layered prompt and messages scoped strictly to `session.session_id`."""
+        bypass_mem = bool(resolution and resolution.bypass_semantic_memory) or is_fast_greeting(user_text)
+        retrieved = (
+            await self.memory.search(user_text, limit=self.settings.memory_max_retrieved)
+            if (self.memory.is_enabled and not bypass_mem)
+            else []
+        )
+        memory_context = format_memories_for_prompt(retrieved)
+        active_task = await self.agent.get_active_task(session_id=session.session_id)
+        system_prompt = self._build_system_prompt(
+            session,
+            identity,
+            memory_context="",
+            user_text=user_text,
+            modality=modality,
+        )
+        bundle = self.context_manager.build_layered_context(
+            conversation_id=session.session_id,
+            messages=session.messages,
+            num_ctx=int(getattr(self.settings, "ollama_num_ctx", 8192) or 8192),
+            reserve_response_tokens=int(getattr(self.settings, "ollama_num_predict", 1024) or 1024),
+            active_task=active_task,
+            resolution=resolution,
+            long_term_memory_text=memory_context,
+        )
+        if bundle.system_context_note:
+            system_prompt = f"{system_prompt}\n\n{bundle.system_context_note}"
+        bundle.retrieved_memory_count = len(retrieved)
+        messages: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
+        messages.extend(bundle.selected_history)
+        return system_prompt, messages, bundle
+
+    async def _record_context_artifacts_from_tool(
+        self,
+        *,
+        session_id: str,
+        tool_name: str,
+        arguments: Dict[str, Any],
+        result_data: Optional[Dict[str, Any]],
+        success: bool,
+    ) -> None:
+        if not success:
+            return
+        artifacts: List[Dict[str, Any]] = []
+        data = result_data or {}
+        if tool_name == "manage_application" and arguments.get("app_name"):
+            artifacts.append({"entity_type": "application", "display_name": str(arguments["app_name"]), "value": str(arguments["app_name"])})
+        elif tool_name == "open_item" and arguments.get("target"):
+            t = str(arguments["target"]).strip()
+            etype = "website" if t.startswith(("http://", "https://")) else "file"
+            artifacts.append({"entity_type": etype, "display_name": Path(t).name or t, "value": t})
+            if arguments.get("app_name"):
+                artifacts.append({"entity_type": "application", "display_name": str(arguments["app_name"]), "value": str(arguments["app_name"])})
+        elif tool_name == "manage_file":
+            p = data.get("path") or data.get("destination") or arguments.get("destination") or arguments.get("path")
+            if p and arguments.get("action") != "trash":
+                artifacts.append({"entity_type": "file", "display_name": Path(str(p)).name, "value": str(p)})
+        elif tool_name == "read_file_content" and (data.get("path") or arguments.get("path")):
+            p = str(data.get("path") or arguments.get("path"))
+            artifacts.append({"entity_type": "document", "display_name": Path(p).name, "value": p})
+        elif tool_name == "open_vscode" and arguments.get("project_path"):
+            artifacts.append({"entity_type": "application", "display_name": "Visual Studio Code", "value": "Visual Studio Code"})
+            artifacts.append({"entity_type": "file", "display_name": Path(str(arguments["project_path"])).name, "value": str(arguments["project_path"])})
+        if artifacts:
+            self.context_manager.record_assistant_turn(session_id, "", tools_used=[tool_name], artifacts=artifacts)
 
     async def _maybe_cleanup_idle_browser(self) -> None:
         """Throttled O(1) idle cleanup for JARVIS-owned Playwright windows without polling threads."""
@@ -1070,6 +1238,74 @@ class JarvisEngine:
                     progress_summary=output[:200],
                 )
 
+    @staticmethod
+    def _is_task_cancellation_command(cleaned_message: str) -> bool:
+        """Detect explicit EN/HI/Hinglish requests to cancel an active running task."""
+        low = (cleaned_message or "").strip().lower().strip(" .,!?।")
+        if not low:
+            return False
+        exact = {
+            "stop",
+            "cancel",
+            "abort",
+            "stop it",
+            "stop this",
+            "stop now",
+            "cancel this",
+            "cancel it",
+            "cancel task",
+            "cancel this task",
+            "cancel the task",
+            "cancel the current task",
+            "stop task",
+            "stop this task",
+            "stop the task",
+            "stop the current operation",
+            "stop current operation",
+            "stop current task",
+            "abort task",
+            "abort this task",
+            "bas karo",
+            "band karo",
+            "rok do",
+            "roko",
+            "ruk jao",
+            "isko cancel karo",
+            "isko band karo",
+            "isko rok do",
+            "task cancel karo",
+            "cancel karo",
+            "रुक जाओ",
+            "रोको",
+            "बंद करो",
+            "बस करो",
+            "कैंसल करो",
+            "टास्क कैंसल करो",
+        }
+        if low in exact:
+            return True
+        return bool(
+            re.fullmatch(
+                r"(?:please\s+)?(?:stop|cancel|abort)(?:\s+(?:the|this|current))?\s+(?:task|operation|workflow|process)(?:\s+(?:please|now))?",
+                low,
+            )
+            or re.fullmatch(r"(?:isko|ye|yeh|current\s+task)\s+(?:cancel|stop|band|rok)\s+(?:karo|kar\s+do|do)", low)
+        )
+
+    async def _maybe_handle_task_cancellation(
+        self,
+        cleaned_message: str,
+        session_id: str,
+    ) -> Optional[str]:
+        """Cancel ONLY the active agent task belonging to `session_id` on explicit user cancellation."""
+        if not self._is_task_cancellation_command(cleaned_message):
+            return None
+        active = await self.agent.get_active_task(session_id=session_id)
+        if active is None or active.session_id != session_id:
+            return None
+        cancelled = await self.agent.cancel_task(active.task_id)
+        return cancelled.final_summary or "Task cancelled."
+
     async def _maybe_handle_pending_approval(
         self,
         cleaned_message: str,
@@ -1080,7 +1316,11 @@ class JarvisEngine:
         is_approve = low in ("approve", "yes", "confirm", "proceed", "go ahead", "yes approve", "do it")
         is_deny = low in ("deny", "cancel", "no", "reject", "abort", "don't")
 
-        if is_approve or is_deny:
+        has_pending_task = any(
+            t.session_id == session_id and t.state == AgentTaskState.WAITING_FOR_APPROVAL
+            for t in getattr(self.agent, "_active_tasks", {}).values()
+        ) or bool(getattr(self.agent, "_pending_persisted_check", False))
+        if (is_approve or is_deny) and has_pending_task:
             active_agent = await self.agent.get_active_task(session_id=session_id)
             if active_agent is not None and active_agent.state == AgentTaskState.WAITING_FOR_APPROVAL:
                 if is_approve:
@@ -1138,6 +1378,13 @@ class JarvisEngine:
                     success=t_res.success,
                     output=t_res.output,
                 )
+            await self._record_context_artifacts_from_tool(
+                session_id=session_id,
+                tool_name=tool_name,
+                arguments=arguments,
+                result_data=getattr(t_res, "data", None),
+                success=t_res.success,
+            )
             return t_res, None, None
         except ConfirmationRequiredError as exc:
             msg = (
@@ -3544,6 +3791,8 @@ class JarvisEngine:
 
     @staticmethod
     def _format_agent_reply(task: AgentTask, address_user_as: str) -> str:
+        if task.state == AgentTaskState.WAITING_FOR_CLARIFICATION:
+            return task.clarification_question or f"Could you clarify the missing details, {address_user_as}?"
         if task.state == AgentTaskState.WAITING_FOR_APPROVAL:
             if task.pending_approval_id:
                 return (
@@ -3556,6 +3805,56 @@ class JarvisEngine:
                 f"Say 'approve' to begin, {address_user_as}."
             )
         return task.final_summary or f"Task {task.task_id} finished with state {task.state.value}."
+
+    async def _maybe_resolve_context_turn(
+        self,
+        *,
+        session: Session,
+        cleaned: str,
+        attachments_metadata: Optional[Sequence[Dict[str, Any]]] = None,
+    ) -> ReferenceResolution:
+        """Resolve contextual references/continuations cleanly with zero DB overhead on normal/greeting turns."""
+        self.context_manager.record_user_turn(
+            session.session_id,
+            cleaned,
+            attachments=attachments_metadata,
+        )
+        recent_task: Optional[AgentTask] = None
+        if not is_fast_greeting(cleaned) and re.search(
+            r"\b(continue|resume|finish|remaining|left|completed\s+so\s+far|aage\s+badh|baaki)\b",
+            cleaned,
+            re.IGNORECASE,
+        ):
+            recent_task = await self._find_recent_conversation_task(session.session_id)
+        return await self.context_manager.resolve_turn(
+            session.session_id,
+            cleaned,
+            current_attachments=attachments_metadata,
+            recent_task=recent_task,
+        )
+
+    def _record_agent_artifacts(self, session_id: str, task: AgentTask) -> None:
+        if not task.plan:
+            return
+        artifacts: List[Dict[str, Any]] = []
+        for s in task.plan.steps:
+            if s.status.value != "COMPLETED":
+                continue
+            p = s.result_data.get("path") or s.result_data.get("destination") or s.arguments.get("path")
+            if isinstance(p, str) and p.strip():
+                artifacts.append({"entity_type": "file", "display_name": Path(p.strip()).name, "value": p.strip()})
+            if s.tool_name == "manage_application" and s.arguments.get("app_name"):
+                artifacts.append({"entity_type": "application", "display_name": str(s.arguments["app_name"]), "value": str(s.arguments["app_name"])})
+            elif s.tool_name == "open_item" and s.arguments.get("target"):
+                t = str(s.arguments["target"]).strip()
+                etype = "website" if t.startswith(("http://", "https://")) else "file"
+                artifacts.append({"entity_type": etype, "display_name": Path(t).name or t, "value": t})
+        self.context_manager.record_assistant_turn(
+            session_id,
+            task.final_summary,
+            artifacts=artifacts,
+            task_id=task.task_id,
+        )
 
     async def chat(
         self,
@@ -3570,6 +3869,7 @@ class JarvisEngine:
         force_agent: bool = False,
         temporary: bool = False,
         modality: str = "text",
+        attachments_metadata: Optional[Sequence[Dict[str, Any]]] = None,
     ) -> EngineReply:
         """Process a user message with memory retrieval, optional agent planning, and tool calling."""
         cleaned = user_message.strip()
@@ -3602,12 +3902,99 @@ class JarvisEngine:
                 )
             cleaned = remainder.strip()
 
-        run_agent = use_tools and (force_agent or should_use_agent(cleaned))
+        # Zero-overhead fast path for standalone greetings before context/routing/DB lookups
+        if not force_agent:
+            fast_plan = choose_response(
+                cleaned,
+                model=self.settings.ollama_model,
+                address=current_identity.address_user_as,
+                enabled=self.settings.adaptive_thinking,
+                override=think,
+                agent=False,
+                has_attachment=False,
+            )
+            if fast_plan.greeting is not None:
+                await self.sessions.append_message(session.session_id, "assistant", fast_plan.greeting)
+                return EngineReply(
+                    session_id=session.session_id,
+                    content=fast_plan.greeting,
+                    assistant_name=current_identity.assistant_name,
+                    model=LOCAL_GREETING,
+                    message_count=session.message_count,
+                )
+
+        resolution = await self._maybe_resolve_context_turn(
+            session=session,
+            cleaned=cleaned,
+            attachments_metadata=attachments_metadata,
+        )
+        if resolution.resolution_kind == "clarification_needed" and resolution.clarification_question:
+            await self.sessions.append_message(session.session_id, "assistant", resolution.clarification_question)
+            self.context_manager.record_assistant_turn(session.session_id, resolution.clarification_question)
+            return EngineReply(
+                session_id=session.session_id,
+                assistant_name=current_identity.assistant_name,
+                content=resolution.clarification_question,
+                model=self.settings.ollama_model,
+                message_count=session.message_count,
+            )
+        if resolution.resolution_kind == "task_continuation":
+            cont_reply = await self._handle_task_continuation_turn(
+                session=session,
+                resolution=resolution,
+                identity=current_identity,
+            )
+            if cont_reply is not None:
+                await self.sessions.append_message(session.session_id, "assistant", cont_reply)
+                self.context_manager.record_assistant_turn(session.session_id, cont_reply, task_id=resolution.target_task_id)
+                return EngineReply(
+                    session_id=session.session_id,
+                    assistant_name=current_identity.assistant_name,
+                    content=cont_reply,
+                    model=self.settings.ollama_model,
+                    message_count=session.message_count,
+                )
+        if resolution.resolved:
+            cleaned = resolution.rewritten_text
+
+        has_doc_ctx = bool(self._document_context.get(session.session_id))
+        router = getattr(self.agent, "router", None)
+        if router is not None:
+            routing_decision = router.route(
+                cleaned,
+                has_attachments=False,
+                has_document_context=has_doc_ctx,
+            )
+            needs_plan = routing_decision.needs_planning
+            use_deep = routing_decision.use_deep_reasoning
+        else:
+            routing_decision = None
+            task_cls = classify_task_request(
+                cleaned,
+                has_attachments=False,
+                has_document_context=has_doc_ctx,
+            )
+            needs_plan = task_cls.needs_planning
+            use_deep = task_cls.use_deep_reasoning
+
+        run_agent = use_tools and (force_agent or needs_plan)
         plan = choose_response(
             cleaned, model=self.settings.ollama_model, address=current_identity.address_user_as,
-            enabled=self.settings.adaptive_thinking, override=think, agent=run_agent,
+            enabled=self.settings.adaptive_thinking, override=think,
+            agent=(run_agent or use_deep),
         )
         if use_tools:
+            cancel_reply = await self._maybe_handle_task_cancellation(cleaned, session.session_id)
+            if cancel_reply is not None:
+                await self.sessions.append_message(session.session_id, "assistant", cancel_reply)
+                return EngineReply(
+                    session_id=session.session_id,
+                    assistant_name=current_identity.assistant_name,
+                    content=cancel_reply,
+                    model=self.settings.ollama_model,
+                    message_count=session.message_count,
+                )
+
             approval_reply = await self._maybe_handle_pending_approval(cleaned, session.session_id)
             if approval_reply is not None:
                 await self.sessions.append_message(session.session_id, "assistant", approval_reply)
@@ -3625,8 +4012,12 @@ class JarvisEngine:
                     session_id=session.session_id,
                     personality_id=self.active_personality.id,
                     plan_think=bool(plan.think),
+                    has_document_context=has_doc_ctx,
+                    conversation_context=resolution.context_note,
+                    routing_decision=routing_decision,
                 )
                 reply_text = self._format_agent_reply(task, current_identity.address_user_as)
+                self._record_agent_artifacts(session.session_id, task)
                 await self.sessions.append_message(session.session_id, "assistant", reply_text)
                 return EngineReply(
                     session_id=session.session_id,
@@ -3647,6 +4038,7 @@ class JarvisEngine:
             if direct_action is not None:
                 reply_text, d_tools, d_approval = direct_action
                 await self.sessions.append_message(session.session_id, "assistant", reply_text)
+                self.context_manager.record_assistant_turn(session.session_id, reply_text, tools_used=d_tools)
                 if not temporary:
                     await self._post_turn_memory_hooks(
                         user_text=cleaned,
@@ -3843,18 +4235,12 @@ class JarvisEngine:
                     pending_approval_id=done_ev.pending_approval_id if done_ev else None,
                 )
 
-        retrieved = (
-            await self.memory.search(cleaned, limit=self.settings.memory_max_retrieved)
-            if self.memory.is_enabled
-            else []
-        )
-        memory_context = format_memories_for_prompt(retrieved)
-        system_prompt = self._build_system_prompt(
-            session, current_identity, memory_context=memory_context, user_text=cleaned, modality=modality
-        )
-        working_messages: List[Dict[str, Any]] = await self.sessions.build_context_messages(
-            session.session_id,
-            system_prompt=system_prompt,
+        _, working_messages, _ = await self._build_layered_prompt_and_messages(
+            session=session,
+            identity=current_identity,
+            user_text=cleaned,
+            resolution=resolution,
+            modality=modality,
         )
         options = self.settings.ollama_options(option_overrides)
         ollama_tools = self.tools.get_ollama_tools() if (use_tools and self.tools.list_tools()) else None
@@ -3933,6 +4319,7 @@ class JarvisEngine:
         reply_text = last_result.content.strip()
         if reply_text:
             await self.sessions.append_message(session.session_id, "assistant", reply_text)
+            self.context_manager.record_assistant_turn(session.session_id, reply_text, tools_used=tools_used)
 
         if not temporary:
             await self._post_turn_memory_hooks(
@@ -3969,6 +4356,7 @@ class JarvisEngine:
         temporary: bool = False,
         attachment_context: Optional[str] = None,
         modality: str = "text",
+        attachments_metadata: Optional[Sequence[Dict[str, Any]]] = None,
     ) -> AsyncIterator[EngineStreamEvent]:
         """Process a user message with memory retrieval, optional agent planning, and streaming."""
         cleaned = user_message.strip()
@@ -4004,13 +4392,116 @@ class JarvisEngine:
                 return
             cleaned = remainder.strip()
 
-        run_agent = use_tools and (force_agent or should_use_agent(cleaned))
+        # Zero-overhead fast path for standalone greetings before context/routing/DB lookups
+        if not force_agent and not attachment_context:
+            fast_plan = choose_response(
+                cleaned,
+                model=self.settings.ollama_model,
+                address=current_identity.address_user_as,
+                enabled=self.settings.adaptive_thinking,
+                override=think,
+                agent=False,
+                has_attachment=False,
+            )
+            if fast_plan.greeting is not None:
+                await self.sessions.append_message(session.session_id, "assistant", fast_plan.greeting)
+                yield EngineStreamEvent(
+                    session_id=session.session_id,
+                    content=fast_plan.greeting,
+                    done=False,
+                    assistant_name=current_identity.assistant_name,
+                    model=LOCAL_GREETING,
+                )
+                yield EngineStreamEvent(
+                    session_id=session.session_id,
+                    content="",
+                    done=True,
+                    assistant_name=current_identity.assistant_name,
+                    model=LOCAL_GREETING,
+                    message_count=session.message_count,
+                )
+                return
+
+        resolution = await self._maybe_resolve_context_turn(
+            session=session,
+            cleaned=cleaned,
+            attachments_metadata=attachments_metadata,
+        )
+        if resolution.resolution_kind == "clarification_needed" and resolution.clarification_question:
+            await self.sessions.append_message(session.session_id, "assistant", resolution.clarification_question)
+            self.context_manager.record_assistant_turn(session.session_id, resolution.clarification_question)
+            yield EngineStreamEvent(
+                session_id=session.session_id,
+                content=resolution.clarification_question,
+                done=True,
+                assistant_name=current_identity.assistant_name,
+                model=self.settings.ollama_model,
+                message_count=session.message_count,
+            )
+            return
+        if resolution.resolution_kind == "task_continuation":
+            cont_reply = await self._handle_task_continuation_turn(
+                session=session,
+                resolution=resolution,
+                identity=current_identity,
+            )
+            if cont_reply is not None:
+                await self.sessions.append_message(session.session_id, "assistant", cont_reply)
+                self.context_manager.record_assistant_turn(session.session_id, cont_reply, task_id=resolution.target_task_id)
+                yield EngineStreamEvent(
+                    session_id=session.session_id,
+                    content=cont_reply,
+                    done=True,
+                    assistant_name=current_identity.assistant_name,
+                    model=self.settings.ollama_model,
+                    message_count=session.message_count,
+                )
+                return
+        if resolution.resolved:
+            cleaned = resolution.rewritten_text
+
+        has_att = bool(attachment_context)
+        has_doc_ctx = bool(self._document_context.get(session.session_id))
+        router = getattr(self.agent, "router", None)
+        if router is not None:
+            routing_decision = router.route(
+                cleaned,
+                has_attachments=has_att,
+                has_document_context=has_doc_ctx,
+            )
+            needs_plan = routing_decision.needs_planning
+            use_deep = routing_decision.use_deep_reasoning
+        else:
+            routing_decision = None
+            task_cls = classify_task_request(
+                cleaned,
+                has_attachments=has_att,
+                has_document_context=has_doc_ctx,
+            )
+            needs_plan = task_cls.needs_planning
+            use_deep = task_cls.use_deep_reasoning
+
+        run_agent = use_tools and (force_agent or needs_plan)
         plan = choose_response(
             cleaned, model=self.settings.ollama_model, address=current_identity.address_user_as,
-            enabled=self.settings.adaptive_thinking, override=think, agent=run_agent,
-            has_attachment=bool(attachment_context),
+            enabled=self.settings.adaptive_thinking, override=think,
+            agent=(run_agent or use_deep),
+            has_attachment=has_att,
         )
         if use_tools:
+            cancel_reply = await self._maybe_handle_task_cancellation(cleaned, session.session_id)
+            if cancel_reply is not None:
+                await self.sessions.append_message(session.session_id, "assistant", cancel_reply)
+                yield EngineStreamEvent(
+                    session_id=session.session_id,
+                    content=cancel_reply,
+                    done=True,
+                    assistant_name=current_identity.assistant_name,
+                    model=self.settings.ollama_model,
+                    message_count=session.message_count,
+                )
+                return
+
             approval_reply = await self._maybe_handle_pending_approval(cleaned, session.session_id)
             if approval_reply is not None:
                 await self.sessions.append_message(session.session_id, "assistant", approval_reply)
@@ -4026,7 +4517,18 @@ class JarvisEngine:
 
             if run_agent:
                 def _on_agent_ev(ev) -> None:
-                    if on_tool_status is not None:
+                    if on_tool_status is not None and ev.event in (
+                        "planning",
+                        "execution_started",
+                        "step_started",
+                        "step_completed",
+                        "step_failed",
+                        "recovering",
+                        "verifying",
+                        "verification_completed",
+                        "replanned",
+                        "waiting_for_approval",
+                    ):
                         on_tool_status(ev.message)
 
                 self.agent.subscribe(_on_agent_ev)
@@ -4036,12 +4538,24 @@ class JarvisEngine:
                         session_id=session.session_id,
                         personality_id=self.active_personality.id,
                         plan_think=bool(plan.think),
+                        has_attachments=has_att,
+                        has_document_context=has_doc_ctx,
+                        conversation_context=resolution.context_note,
+                        routing_decision=routing_decision,
                     )
                 finally:
                     self.agent.unsubscribe(_on_agent_ev)
 
                 reply_text = self._format_agent_reply(task, current_identity.address_user_as)
+                self._record_agent_artifacts(session.session_id, task)
                 await self.sessions.append_message(session.session_id, "assistant", reply_text)
+                used_step_tools = list(
+                    dict.fromkeys(
+                        s.tool_name
+                        for s in (task.plan.steps if task.plan else [])
+                        if s.tool_name and s.status.value == "COMPLETED"
+                    )
+                )
                 yield EngineStreamEvent(
                     session_id=session.session_id,
                     content=reply_text,
@@ -4049,6 +4563,7 @@ class JarvisEngine:
                     assistant_name=current_identity.assistant_name,
                     model=self.settings.ollama_model,
                     message_count=session.message_count,
+                    tools_used=used_step_tools,
                     pending_approval_id=task.pending_approval_id,
                 )
                 return
@@ -4064,6 +4579,7 @@ class JarvisEngine:
             if direct_action is not None:
                 reply_text, d_tools, d_approval = direct_action
                 await self.sessions.append_message(session.session_id, "assistant", reply_text)
+                self.context_manager.record_assistant_turn(session.session_id, reply_text, tools_used=d_tools)
                 if not temporary:
                     await self._post_turn_memory_hooks(
                         user_text=cleaned,
@@ -4194,18 +4710,12 @@ class JarvisEngine:
                     yield ev
                 return
 
-        retrieved = (
-            await self.memory.search(cleaned, limit=self.settings.memory_max_retrieved)
-            if self.memory.is_enabled
-            else []
-        )
-        memory_context = format_memories_for_prompt(retrieved)
-        system_prompt = self._build_system_prompt(
-            session, current_identity, memory_context=memory_context, user_text=cleaned, modality=modality
-        )
-        working_messages: List[Dict[str, Any]] = await self.sessions.build_context_messages(
-            session.session_id,
-            system_prompt=system_prompt,
+        _, working_messages, _ = await self._build_layered_prompt_and_messages(
+            session=session,
+            identity=current_identity,
+            user_text=cleaned,
+            resolution=resolution,
+            modality=modality,
         )
         options = self.settings.ollama_options(option_overrides)
         ollama_tools = self.tools.get_ollama_tools() if (use_tools and self.tools.list_tools()) else None
@@ -4240,6 +4750,11 @@ class JarvisEngine:
                 full_reply = "".join(accumulated).strip()
                 if full_reply:
                     await self.sessions.append_message(session.session_id, "assistant", full_reply)
+                    self.context_manager.record_assistant_turn(
+                        session.session_id,
+                        full_reply,
+                        tools_used=list(dict.fromkeys(tools_used)),
+                    )
                 if not temporary:
                     await self._post_turn_memory_hooks(
                         user_text=cleaned,
