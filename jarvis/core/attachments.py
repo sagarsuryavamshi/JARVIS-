@@ -478,6 +478,8 @@ class AttachmentManager:
         attachment_ids: List[str],
         *,
         user_query: str = "",
+        context_manager: Any = None,
+        conversation_id: Optional[str] = None,
     ) -> Tuple[List[Dict[str, Any]], str, List[str]]:
         """Process attachments into `(metadata_list, untrusted_prompt_block, warnings)`."""
         if not attachment_ids:
@@ -505,6 +507,16 @@ class AttachmentManager:
                 )
                 if obs.route_used == "unavailable":
                     raise RuntimeError(obs.summary)
+                if context_manager is not None and conversation_id:
+                    context_manager.record_visual_observation(
+                        conversation_id,
+                        source="image_file",
+                        summary=obs.summary,
+                        ocr_text=obs.ocr_text,
+                        errors_detected=obs.errors_detected,
+                        app_name=item.name,
+                        route_used=obs.route_used,
+                    )
                 ocr_part = f"\nExtracted OCR text:\n{obs.ocr_text[:2500]}" if obs.ocr_text else ""
                 blocks.append(
                     f"[ATTACHED_FILE name=\"{item.name}\" kind=\"image\" size=\"{item.width}x{item.height}px\" route=\"{obs.route_used}\" "

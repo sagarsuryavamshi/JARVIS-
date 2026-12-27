@@ -453,13 +453,25 @@ def _format_macos_perm_hint(stderr: str) -> str:
 
 
 class ManageAppArgs(BaseModel):
-    action: Literal["open", "close", "switch", "minimize", "list", "list_installed", "check_available"]
+    action: Literal[
+        "open",
+        "close",
+        "switch",
+        "minimize",
+        "maximize",
+        "restore",
+        "list",
+        "list_installed",
+        "check_available",
+    ]
     app_name: Optional[str] = Field(default=None, max_length=100)
+    new_window: bool = False
 
 
 class OpenItemArgs(BaseModel):
     target: str = Field(..., min_length=1, max_length=1000)
     app_name: Optional[str] = Field(default=None, max_length=100)
+    reveal_in_folder: bool = False
 
 
 class SystemAudioDisplayArgs(BaseModel):
@@ -476,10 +488,14 @@ class SystemAudioDisplayArgs(BaseModel):
         "brightness_down",
     ]
     level: Optional[int] = Field(default=None, ge=0, le=100)
+    monitor_target: Optional[str] = Field(default=None, max_length=120)
 
 
 class SystemInfoArgs(BaseModel):
     include_processes: bool = False
+    focus: Optional[
+        Literal["battery", "all", "processor", "memory", "ram", "gpu", "acceleration", "ollama", "storage", "hardware"]
+    ] = None
 
 
 class MediaControlArgs(BaseModel):
@@ -495,23 +511,76 @@ class WindowShortcutArgs(BaseModel):
 
 
 class PowerActionArgs(BaseModel):
-    action: Literal["lock_screen", "sleep_display", "shutdown", "restart"]
+    action: Literal["lock_screen", "sleep", "sleep_display", "shutdown", "restart", "sign_out"]
 
 
 class ScreenshotArgs(BaseModel):
     filename: Optional[str] = Field(default=None, max_length=120)
     directory: Optional[str] = Field(default=None, max_length=300)
+    mode: Literal["primary", "display", "active_window", "full_desktop"] = "primary"
+    display_index: int = Field(default=0, ge=0, le=16)
 
 
 class SystemConnectivityArgs(BaseModel):
     feature: Literal["wifi", "bluetooth", "airdrop", "dark_mode"]
-    action: Literal["on", "off", "status", "everyone", "contacts_only"] = "status"
+    action: Literal["on", "off", "status", "everyone", "contacts_only", "devices", "open_settings"] = "status"
+
+
+class OpenSettingsArgs(BaseModel):
+    page: Literal[
+        "display",
+        "sound",
+        "wifi",
+        "bluetooth",
+        "battery",
+        "power",
+        "storage",
+        "camera",
+        "microphone",
+        "accessibility",
+        "apps",
+        "windows_update",
+    ]
 
 
 # --- Handlers ---
 
 
 async def _handle_manage_app(args: ManageAppArgs, ctx: ToolContext) -> ToolResult:
+    from jarvis.platform import get_platform_adapter
+
+    adapter = get_platform_adapter()
+    if adapter.os_family == "windows":
+        from jarvis.platform.windows_apps import get_windows_app_controller
+
+        res = await get_windows_app_controller().manage_app(
+            action=args.action,
+            app_name=args.app_name,
+            new_window=args.new_window,
+        )
+        return ToolResult(
+            success=bool(res.get("success", False)),
+            verified=bool(res.get("verified", False)),
+            output=str(res.get("output") or ""),
+            data=dict(res.get("data") or {}),
+            error=res.get("error"),
+        )
+    if adapter.os_family == "linux":
+        from jarvis.platform.linux_control import get_linux_app_controller
+
+        res = await get_linux_app_controller().manage_app(
+            action=args.action,
+            app_name=args.app_name,
+            new_window=args.new_window,
+        )
+        return ToolResult(
+            success=bool(res.get("success", False)),
+            verified=bool(res.get("verified", False)),
+            output=str(res.get("output") or ""),
+            data=dict(res.get("data") or {}),
+            error=res.get("error"),
+        )
+
     if args.action == "list":
         res = await _run_applescript(
             'tell application "System Events" to get name of every application process whose background only is false'
@@ -652,6 +721,21 @@ async def _handle_manage_app(args: ManageAppArgs, ctx: ToolContext) -> ToolResul
             return ToolResult(success=False, verified=False, output=_format_macos_perm_hint(res.stderr), error=res.stderr)
         return ToolResult(success=True, output=f"Minimized {app_name} windows.")
 
+    if args.action in ("maximize", "restore"):
+        act_script = (
+            f'tell application "System Events" to tell process "{app_name}" '
+            + (
+                'to set value of attribute "AXMinimized" of windows to false'
+                if args.action == "restore"
+                else 'to set value of attribute "AXFullScreen" of front window to true'
+            )
+        )
+        res = await _run_applescript(act_script)
+        if res.returncode != 0:
+            return ToolResult(success=False, verified=False, output=_format_macos_perm_hint(res.stderr), error=res.stderr)
+        verb = "Restored" if args.action == "restore" else "Maximized"
+        return ToolResult(success=True, output=f"{verb} {app_name} windows.")
+
     if args.action == "close":
         res = await _run_applescript(f'tell application "{app_name}" to quit')
         if res.returncode != 0:
@@ -662,12 +746,47 @@ async def _handle_manage_app(args: ManageAppArgs, ctx: ToolContext) -> ToolResul
 
 
 async def _handle_open_item(args: OpenItemArgs, ctx: ToolContext) -> ToolResult:
+    from jarvis.platform import get_platform_adapter
+
     target = args.target.strip()
     m_pref = re.match(r"^(?:Created\s+file|Saved\s+(?:file|document|report)\s+(?:to|at))\s+(.+?)\.?$", target, re.IGNORECASE)
     if m_pref:
         target = m_pref.group(1).strip()
 
     req_app_name = args.app_name.strip() if args.app_name else None
+    adapter = get_platform_adapter()
+    if adapter.os_family == "windows":
+        from jarvis.platform.windows_apps import get_windows_app_controller
+
+        res = await get_windows_app_controller().open_item(
+            target=target,
+            app_name=req_app_name,
+            reveal_in_folder=args.reveal_in_folder,
+            authorized_roots=ctx.authorized_roots,
+        )
+        return ToolResult(
+            success=bool(res.get("success", False)),
+            verified=bool(res.get("verified", False)),
+            output=str(res.get("output") or ""),
+            data=dict(res.get("data") or {}),
+            error=res.get("error"),
+        )
+    if adapter.os_family == "linux":
+        from jarvis.platform.linux_control import get_linux_app_controller
+
+        res = await get_linux_app_controller().open_item(
+            target=target,
+            app_name=req_app_name,
+            reveal_in_folder=args.reveal_in_folder,
+            authorized_roots=ctx.authorized_roots,
+        )
+        return ToolResult(
+            success=bool(res.get("success", False)),
+            verified=bool(res.get("verified", False)),
+            output=str(res.get("output") or ""),
+            data=dict(res.get("data") or {}),
+            error=res.get("error"),
+        )
     resolved_app: Optional[InstalledApp] = None
     if req_app_name:
         resolved_app = await asyncio.to_thread(resolve_macos_app, req_app_name)
@@ -712,11 +831,14 @@ async def _handle_open_item(args: OpenItemArgs, ctx: ToolContext) -> ToolResult:
         )
 
     resolved = validate_path(target, authorized_roots=ctx.authorized_roots, must_exist=True)
-    cmd = (
-        (["open", "-b", resolved_app.bundle_id, str(resolved)] if resolved_app.bundle_id else ["open", "-a", resolved_app.name, str(resolved)])
-        if resolved_app is not None
-        else ["open", str(resolved)]
-    )
+    if args.reveal_in_folder:
+        cmd = ["open", "-R", str(resolved)]
+    else:
+        cmd = (
+            (["open", "-b", resolved_app.bundle_id, str(resolved)] if resolved_app.bundle_id else ["open", "-a", resolved_app.name, str(resolved)])
+            if resolved_app is not None
+            else ["open", str(resolved)]
+        )
     res = await _run_exec(cmd)
     if res.returncode != 0:
         return ToolResult(success=False, verified=False, output=res.stderr.strip(), error=res.stderr)
@@ -802,6 +924,39 @@ async def _get_volume_state() -> Tuple[Optional[int], bool, Optional[str]]:
 
 
 async def _handle_audio_display(args: SystemAudioDisplayArgs, ctx: ToolContext) -> ToolResult:
+    from jarvis.platform import get_platform_adapter
+
+    if get_platform_adapter().os_family == "windows":
+        from jarvis.platform.windows_system import get_windows_system_controller
+
+        res = await get_windows_system_controller().handle_audio_display(
+            action=args.action,
+            level=args.level,
+            monitor_target=args.monitor_target,
+        )
+        return ToolResult(
+            success=bool(res.get("success", False)),
+            verified=bool(res.get("verified", False)),
+            output=str(res.get("output") or ""),
+            data=dict(res.get("data") or {}),
+            error=res.get("error"),
+        )
+    if get_platform_adapter().os_family == "linux":
+        from jarvis.platform.linux_control import get_linux_system_controller
+
+        res = await get_linux_system_controller().handle_audio_display(
+            action=args.action,
+            level=args.level,
+            monitor_target=args.monitor_target,
+        )
+        return ToolResult(
+            success=bool(res.get("success", False)),
+            verified=bool(res.get("verified", False)),
+            output=str(res.get("output") or ""),
+            data=dict(res.get("data") or {}),
+            error=res.get("error"),
+        )
+
     if args.action == "get_volume":
         vol, muted, err = await _get_volume_state()
         if err is not None:
@@ -924,6 +1079,41 @@ async def _handle_audio_display(args: SystemAudioDisplayArgs, ctx: ToolContext) 
 
 
 async def _handle_system_info(args: SystemInfoArgs, ctx: ToolContext) -> ToolResult:
+    from jarvis.platform import format_hardware_answer, get_hardware_service, get_platform_adapter
+
+    focus = (args.focus or "all").strip().lower()
+    if focus in ("processor", "memory", "ram", "gpu", "acceleration", "ollama", "hardware"):
+        hw = await get_hardware_service().get_profile()
+        return ToolResult(
+            success=True,
+            verified=True,
+            output=format_hardware_answer(hw, focus=focus),
+            data=hw.to_dict(),
+        )
+
+    if get_platform_adapter().os_family == "windows":
+        from jarvis.platform.windows_system import get_windows_system_controller
+
+        res = await get_windows_system_controller().handle_system_info(focus=args.focus)
+        return ToolResult(
+            success=bool(res.get("success", False)),
+            verified=bool(res.get("verified", False)),
+            output=str(res.get("output") or ""),
+            data=dict(res.get("data") or {}),
+            error=res.get("error"),
+        )
+    if get_platform_adapter().os_family == "linux":
+        from jarvis.platform.linux_control import get_linux_system_controller
+
+        res = await get_linux_system_controller().handle_system_info(focus=args.focus)
+        return ToolResult(
+            success=bool(res.get("success", False)),
+            verified=bool(res.get("verified", False)),
+            output=str(res.get("output") or ""),
+            data=dict(res.get("data") or {}),
+            error=res.get("error"),
+        )
+
     cpu = await asyncio.to_thread(psutil.cpu_percent, 0.2)
     mem = psutil.virtual_memory()
     disk = psutil.disk_usage("/")
@@ -1183,6 +1373,37 @@ async def _handle_media_control(args: MediaControlArgs, ctx: ToolContext) -> Too
 
 
 async def _handle_window_shortcut(args: WindowShortcutArgs, ctx: ToolContext) -> ToolResult:
+    from jarvis.platform import get_platform_adapter
+
+    adapter = get_platform_adapter()
+    if adapter.os_family == "linux":
+        from jarvis.platform.linux_control import get_linux_app_controller
+
+        ctrl = get_linux_app_controller()
+        if args.action == "minimize_front":
+            return ToolResult(
+                success=False,
+                verified=False,
+                output="Front-window minimization is restricted on Wayland or requires xdotool on X11.",
+                error="Unsupported on current Linux session",
+            )
+        if args.action in ("zoom_front", "hide_front", "shortcut"):
+            listing = await asyncio.to_thread(ctrl.list_running_windows)
+            return ToolResult(
+                success=False,
+                verified=False,
+                output=f"Arbitrary synthetic window action '{args.action}' is restricted on Linux ({listing['session_type']}).",
+                error="Unsupported on Linux",
+                data=listing,
+            )
+    if adapter.os_family == "windows":
+        return ToolResult(
+            success=False,
+            verified=False,
+            output="Use manage_application or direct window controls on Windows.",
+            error="Use manage_application",
+        )
+
     if args.action == "minimize_front":
         script = 'tell application "System Events" to set value of attribute "AXMinimized" of window 1 of (first application process whose frontmost is true) to true'
     elif args.action == "zoom_front":
@@ -1206,7 +1427,32 @@ async def _handle_window_shortcut(args: WindowShortcutArgs, ctx: ToolContext) ->
 
 
 async def _handle_power_action(args: PowerActionArgs, ctx: ToolContext) -> ToolResult:
-    if args.action == "sleep_display":
+    from jarvis.platform import get_platform_adapter
+
+    if get_platform_adapter().os_family == "windows":
+        from jarvis.platform.windows_system import get_windows_system_controller
+
+        res = await get_windows_system_controller().handle_power_action(args.action)
+        return ToolResult(
+            success=bool(res.get("success", False)),
+            verified=bool(res.get("verified", False)),
+            output=str(res.get("output") or ""),
+            data=dict(res.get("data") or {}),
+            error=res.get("error"),
+        )
+    if get_platform_adapter().os_family == "linux":
+        from jarvis.platform.linux_control import get_linux_system_controller
+
+        res = await get_linux_system_controller().handle_power_action(args.action)
+        return ToolResult(
+            success=bool(res.get("success", False)),
+            verified=bool(res.get("verified", False)),
+            output=str(res.get("output") or ""),
+            data=dict(res.get("data") or {}),
+            error=res.get("error"),
+        )
+
+    if args.action in ("sleep_display", "sleep"):
         res = await _run_exec(["pmset", "displaysleepnow"])
         if res.returncode != 0:
             return ToolResult(success=False, verified=False, output=res.stderr.strip(), error=res.stderr)
@@ -1217,6 +1463,12 @@ async def _handle_power_action(args: PowerActionArgs, ctx: ToolContext) -> ToolR
         if res.returncode != 0:
             return ToolResult(success=False, verified=False, output=_format_macos_perm_hint(res.stderr), error=res.stderr)
         return ToolResult(success=True, output="Screen locked.")
+
+    if args.action == "sign_out":
+        res = await _run_applescript('tell application "loginwindow" to «event aevtrlgo»')
+        if res.returncode != 0:
+            return ToolResult(success=False, verified=False, output=_format_macos_perm_hint(res.stderr), error=res.stderr)
+        return ToolResult(success=True, output="Sign-out requested.")
 
     if args.action == "shutdown":
         res = await _run_applescript('tell application "System Events" to shut down')
@@ -1234,6 +1486,43 @@ async def _handle_power_action(args: PowerActionArgs, ctx: ToolContext) -> ToolR
 
 
 async def _handle_screenshot(args: ScreenshotArgs, ctx: ToolContext) -> ToolResult:
+    from jarvis.platform import get_platform_adapter
+
+    if get_platform_adapter().os_family == "windows":
+        from jarvis.platform.windows_system import get_windows_system_controller
+
+        res = await get_windows_system_controller().handle_screenshot(
+            filename=args.filename,
+            directory=args.directory,
+            mode=args.mode,
+            display_index=args.display_index,
+            authorized_roots=ctx.authorized_roots,
+        )
+        return ToolResult(
+            success=bool(res.get("success", False)),
+            verified=bool(res.get("verified", False)),
+            output=str(res.get("output") or ""),
+            data=dict(res.get("data") or {}),
+            error=res.get("error"),
+        )
+    if get_platform_adapter().os_family == "linux":
+        from jarvis.platform.linux_control import get_linux_system_controller
+
+        res = await get_linux_system_controller().handle_screenshot(
+            filename=args.filename,
+            directory=args.directory,
+            mode=args.mode,
+            display_index=args.display_index,
+            authorized_roots=ctx.authorized_roots,
+        )
+        return ToolResult(
+            success=bool(res.get("success", False)),
+            verified=bool(res.get("verified", False)),
+            output=str(res.get("output") or ""),
+            data=dict(res.get("data") or {}),
+            error=res.get("error"),
+        )
+
     if not shutil.which("screencapture"):
         return ToolResult(success=False, verified=False, output="screencapture utility not found.")
 
@@ -1376,6 +1665,37 @@ def _get_airdrop_mode() -> Optional[str]:
 
 
 async def _handle_system_connectivity(args: SystemConnectivityArgs, ctx: ToolContext) -> ToolResult:
+    from jarvis.platform import get_platform_adapter
+
+    if get_platform_adapter().os_family == "windows":
+        from jarvis.platform.windows_system import get_windows_system_controller
+
+        res = await get_windows_system_controller().handle_connectivity(
+            feature=args.feature,
+            action=args.action,
+        )
+        return ToolResult(
+            success=bool(res.get("success", False)),
+            verified=bool(res.get("verified", False)),
+            output=str(res.get("output") or ""),
+            data=dict(res.get("data") or {}),
+            error=res.get("error"),
+        )
+    if get_platform_adapter().os_family == "linux":
+        from jarvis.platform.linux_control import get_linux_system_controller
+
+        res = await get_linux_system_controller().handle_connectivity(
+            feature=args.feature,
+            action=args.action,
+        )
+        return ToolResult(
+            success=bool(res.get("success", False)),
+            verified=bool(res.get("verified", False)),
+            output=str(res.get("output") or ""),
+            data=dict(res.get("data") or {}),
+            error=res.get("error"),
+        )
+
     if platform.system() != "Darwin":
         return ToolResult(
             success=False,
@@ -1499,8 +1819,63 @@ async def _handle_system_connectivity(args: SystemConnectivityArgs, ctx: ToolCon
     return ToolResult(success=False, verified=False, output="Unsupported connectivity feature.")
 
 
+async def _handle_open_system_settings(args: OpenSettingsArgs, ctx: ToolContext) -> ToolResult:
+    from jarvis.platform import get_platform_adapter
+
+    adapter = get_platform_adapter()
+    if adapter.os_family == "windows":
+        from jarvis.platform.windows_system import get_windows_system_controller
+
+        res = await get_windows_system_controller().handle_open_settings(args.page)
+        return ToolResult(
+            success=bool(res.get("success", False)),
+            verified=bool(res.get("verified", False)),
+            output=str(res.get("output") or ""),
+            data=dict(res.get("data") or {}),
+            error=res.get("error"),
+        )
+    if adapter.os_family == "linux":
+        from jarvis.platform.linux_control import get_linux_system_controller
+
+        res = await get_linux_system_controller().handle_open_settings(args.page)
+        return ToolResult(
+            success=bool(res.get("success", False)),
+            verified=bool(res.get("verified", False)),
+            output=str(res.get("output") or ""),
+            data=dict(res.get("data") or {}),
+            error=res.get("error"),
+        )
+    if adapter.os_family == "macos":
+        pane_map = {
+            "display": "com.apple.Displays-Settings.extension",
+            "sound": "com.apple.Sound-Settings.extension",
+            "wifi": "com.apple.wifi-settings-extension",
+            "bluetooth": "com.apple.BluetoothSettings",
+            "battery": "com.apple.Battery-Settings.extension",
+            "power": "com.apple.Battery-Settings.extension",
+            "storage": "com.apple.settings.Storage",
+            "camera": "com.apple.preference.security?Privacy_Camera",
+            "microphone": "com.apple.preference.security?Privacy_Microphone",
+            "accessibility": "com.apple.preference.security?Privacy_Accessibility",
+            "apps": "com.apple.SystemPreferences",
+            "windows_update": "com.apple.Software-Update-Settings.extension",
+        }
+        ext = pane_map.get(args.page, "")
+        url = f"x-apple.systempreferences:{ext}" if ext else "x-apple.systempreferences:"
+        proc = await _run_exec(["open", url])
+        ok = proc.returncode == 0
+        return ToolResult(
+            success=ok,
+            verified=ok,
+            output=f"Opened macOS {args.page.replace('_', ' ')} settings." if ok else (proc.stderr.strip() or "Could not open System Settings."),
+            data={"page": args.page},
+            error=None if ok else proc.stderr.strip(),
+        )
+    return ToolResult(success=False, verified=False, output=f"Opening system settings is not supported on {adapter.os_name} yet.")
+
+
 def register_macos_tools(registry) -> None:
-    """Register all native macOS automation tools."""
+    """Register all native macOS & cross-platform Windows system automation tools."""
     registry.register(
         ToolDefinition(
             name="manage_application",
@@ -1571,11 +1946,23 @@ def register_macos_tools(registry) -> None:
     registry.register(
         ToolDefinition(
             name="power_action",
-            description="Lock screen, sleep display, or request shutdown/restart.",
+            description="Lock screen, sleep, sleep display, sign out, or request shutdown/restart.",
             parameters_model=PowerActionArgs,
             handler=_handle_power_action,
-            risk_evaluator=lambda a: RiskLevel.CONFIRMATION_REQUIRED if a.action in ("shutdown", "restart") else RiskLevel.SAFE,
-            summary_builder=lambda a: f"Perform system {a.action}",
+            risk_evaluator=lambda a: RiskLevel.CONFIRMATION_REQUIRED if a.action in ("shutdown", "restart", "sign_out") else RiskLevel.SAFE,
+            summary_builder=lambda a: (
+                f"{a.action.replace('_', ' ').capitalize()} may interrupt your current work. Would you like me to continue?"
+            ),
+            category="macos",
+        )
+    )
+    registry.register(
+        ToolDefinition(
+            name="open_system_settings",
+            description="Open an allowlisted Windows Settings URI or macOS System Settings pane without mutating settings.",
+            parameters_model=OpenSettingsArgs,
+            handler=_handle_open_system_settings,
+            risk_level=RiskLevel.SAFE,
             category="macos",
         )
     )

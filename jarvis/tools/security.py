@@ -56,6 +56,7 @@ SENSITIVE_PATH_PARTS: Set[str] = {
     ".netrc",
     ".npmrc",
     ".pypirc",
+    "browser_profile",
 }
 
 SENSITIVE_FILENAMES: Set[str] = {
@@ -199,7 +200,7 @@ def canonical_args_hash(tool_name: str, arguments: Dict[str, Any]) -> str:
 
 @dataclass
 class PendingApproval:
-    """Single-use, time-bounded approval bound to an exact tool invocation."""
+    """Single-use, time-bounded approval bound to exact tool, arguments, session, and user profile."""
 
     approval_id: str
     tool_name: str
@@ -208,6 +209,7 @@ class PendingApproval:
     session_id: str
     summary: str
     risk_level: RiskLevel
+    user_profile: str = "owner"
     created_at: float = field(default_factory=time.time)
     expires_at: float = field(default_factory=lambda: time.time() + 60.0)
     approved: bool = False
@@ -215,7 +217,7 @@ class PendingApproval:
 
 
 class ApprovalManager:
-    """Manages pending and granted approvals bound to exact tool arguments and TTL."""
+    """Manages pending and granted approvals bound to exact tool arguments, target, profile, and TTL."""
 
     def __init__(self, ttl_seconds: float = 60.0) -> None:
         self.ttl_seconds = ttl_seconds
@@ -237,6 +239,8 @@ class ApprovalManager:
         arguments: Dict[str, Any],
         session_id: str,
         summary: str,
+        *,
+        user_profile: str = "owner",
     ) -> PendingApproval:
         self._prune()
         now = time.time()
@@ -248,6 +252,7 @@ class ApprovalManager:
             session_id=session_id,
             summary=summary,
             risk_level=RiskLevel.CONFIRMATION_REQUIRED,
+            user_profile=user_profile,
             created_at=now,
             expires_at=now + self.ttl_seconds,
         )
@@ -282,8 +287,11 @@ class ApprovalManager:
         approval_id: Optional[str],
         tool_name: str,
         arguments: Dict[str, Any],
+        *,
+        session_id: Optional[str] = None,
+        user_profile: Optional[str] = None,
     ) -> bool:
-        """Verify approval_id is approved, unexpired, and bound to exact tool+args."""
+        """Verify approval_id is approved, unexpired, single-use, and bound to exact tool+args+profile."""
         if not approval_id:
             return False
         self._prune()
@@ -293,6 +301,14 @@ class ApprovalManager:
         if time.time() > item.expires_at:
             del self._pending[approval_id]
             return False
+        if session_id is not None and item.session_id != session_id:
+            raise SecurityError(
+                f"Approval '{approval_id}' belongs to a different session and cannot be replayed."
+            )
+        if user_profile is not None and item.user_profile != user_profile:
+            raise SecurityError(
+                f"Approval '{approval_id}' belongs to a different user profile."
+            )
         expected_hash = canonical_args_hash(tool_name, arguments)
         if item.tool_name != tool_name or item.arguments_hash != expected_hash:
             raise SecurityError(

@@ -171,6 +171,31 @@ class OllamaClient:
             return True
         return False
 
+    async def list_running_models(self, *, timeout_seconds: float = 0.8) -> List[Dict[str, Any]]:
+        """Inspect currently resident Ollama models via `/api/ps` without starting or loading models."""
+        try:
+            async with httpx.AsyncClient(base_url=self.base_url, timeout=timeout_seconds) as client:
+                response = await client.get("/api/ps")
+                response.raise_for_status()
+                payload = response.json()
+        except Exception:
+            return []
+
+        running: List[Dict[str, Any]] = []
+        for item in payload.get("models", []) or []:
+            if not isinstance(item, dict) or not item.get("name"):
+                continue
+            size_b = int(item.get("size", 0) or 0)
+            vram_b = int(item.get("size_vram", 0) or 0)
+            running.append(
+                {
+                    "name": str(item["name"]),
+                    "size_gb": round(size_b / (1024 ** 3), 2) if size_b > 0 else 0.0,
+                    "size_vram_gb": round(vram_b / (1024 ** 3), 2) if vram_b > 0 else 0.0,
+                }
+            )
+        return running
+
     def _log_timings(self, data: Dict[str, Any], think: bool) -> None:
         if not self.response_timings:
             return

@@ -138,6 +138,8 @@ class DesktopBackendClient {
     return (await resp.json()) as T;
   }
 
+  private beforeUnloadHandler: (() => void) | null = null;
+
   async init(opts?: { floatingView?: boolean }): Promise<void> {
     if (opts?.floatingView !== undefined) {
       this.floatingView = Boolean(opts.floatingView);
@@ -145,6 +147,13 @@ class DesktopBackendClient {
     if (this.initialized) return;
     this.initialized = true;
     this.intentionalClose = false;
+
+    if (typeof window !== "undefined" && !this.beforeUnloadHandler) {
+      this.beforeUnloadHandler = () => {
+        this.dispose();
+      };
+      window.addEventListener("beforeunload", this.beforeUnloadHandler);
+    }
 
     const store = useAssistantStore.getState();
     store.setOperationalState("connecting");
@@ -1074,6 +1083,14 @@ class DesktopBackendClient {
   dispose(): void {
     this.intentionalClose = true;
     this.resetAudioLevels();
+    if (typeof window !== "undefined" && this.beforeUnloadHandler) {
+      window.removeEventListener("beforeunload", this.beforeUnloadHandler);
+      this.beforeUnloadHandler = null;
+    }
+    if (this.draftSyncTimer !== null) {
+      window.clearTimeout(this.draftSyncTimer);
+      this.draftSyncTimer = null;
+    }
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -1539,8 +1556,116 @@ class DesktopBackendClient {
     });
   }
 
+  async testMicrophone(payload?: {
+    input_device?: string | null;
+    duration_seconds?: number;
+  }): Promise<{
+    ok: boolean;
+    level: number;
+    speech_detected: boolean;
+    device_name: string;
+    notice?: string | null;
+    error?: string;
+  }> {
+    return this.fetchJson("/voice/mic-test", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
   async getDiagnostics(): Promise<Record<string, unknown>> {
     return this.fetchJson<Record<string, unknown>>("/desktop/diagnostics");
+  }
+
+  async getHardwareIntelligence(refresh = false): Promise<{
+    hardware_intelligence?: import("../types/assistant").HardwareIntelligenceProfile;
+  }> {
+    return this.fetchJson(`/system/hardware?refresh=${refresh ? "true" : "false"}`);
+  }
+
+  async getModelRecommendations(
+    refresh = false,
+    mode?: string
+  ): Promise<import("../types/assistant").ModelRecommendationReport> {
+    const qs = new URLSearchParams({ refresh: refresh ? "true" : "false" });
+    if (mode) qs.set("mode", mode);
+    return this.fetchJson(`/system/models/recommend?${qs.toString()}`);
+  }
+
+  async applyModelConfiguration(payload: Record<string, unknown>): Promise<{
+    applied: boolean;
+    rolled_back: boolean;
+    message: string;
+    settings?: import("../types/assistant").FullAppSettings;
+  }> {
+    const res = await this.fetchJson<{
+      applied: boolean;
+      rolled_back: boolean;
+      message: string;
+      settings?: import("../types/assistant").FullAppSettings;
+    }>("/system/models/apply", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    if (res.settings) this.syncFloatingFromAppSettings(res.settings);
+    return res;
+  }
+
+  async rollbackModelConfiguration(): Promise<{
+    restored: boolean;
+    message: string;
+    settings?: import("../types/assistant").FullAppSettings;
+  }> {
+    const res = await this.fetchJson<{
+      restored: boolean;
+      message: string;
+      settings?: import("../types/assistant").FullAppSettings;
+    }>("/system/models/rollback", { method: "POST" });
+    if (res.settings) this.syncFloatingFromAppSettings(res.settings);
+    return res;
+  }
+
+  async getPermissionsStatus(refresh = false): Promise<{
+    permissions: import("../types/assistant").ManagedPermissionRecord[];
+    authorized_folders: Array<{ path: string; access: "read_only" | "read_write"; label: string; exists: boolean }>;
+  }> {
+    return this.fetchJson(`/permissions/status?refresh=${refresh ? "true" : "false"}`);
+  }
+
+  async setFeaturePermission(preference_key: string, enabled: boolean): Promise<{
+    ok: boolean;
+    permissions?: import("../types/assistant").ManagedPermissionRecord[];
+  }> {
+    return this.fetchJson("/permissions/preference", {
+      method: "POST",
+      body: JSON.stringify({ preference_key, enabled }),
+    });
+  }
+
+  async openPermissionSystemSettings(permission_id: string): Promise<{ opened: boolean; url?: string | null }> {
+    return this.fetchJson("/permissions/open-settings", {
+      method: "POST",
+      body: JSON.stringify({ permission_id }),
+    });
+  }
+
+  async addAuthorizedFolder(path: string, access: "read_only" | "read_write"): Promise<{
+    ok: boolean;
+    folders: Array<{ path: string; access: "read_only" | "read_write"; label: string; exists: boolean }>;
+  }> {
+    return this.fetchJson("/permissions/folders", {
+      method: "POST",
+      body: JSON.stringify({ path, access }),
+    });
+  }
+
+  async removeAuthorizedFolder(path: string): Promise<{
+    ok: boolean;
+    folders: Array<{ path: string; access: "read_only" | "read_write"; label: string; exists: boolean }>;
+  }> {
+    return this.fetchJson(`/permissions/folders?path=${encodeURIComponent(path)}`, {
+      method: "DELETE",
+    });
   }
 }
 

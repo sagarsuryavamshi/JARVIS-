@@ -141,8 +141,15 @@ def register_vision_tools(
         except Exception as exc:
             return ToolResult(success=False, output=f"Invalid observation timestamp: {exc}", error=str(exc), verified=False)
 
-        # Guard 2: Verify foreground app hasn't unexpectedly changed
+        # Guard 2: Verify native UI automation support & foreground app hasn't unexpectedly changed
         adapter = get_platform_adapter()
+        if not adapter.supports_native_automation():
+            return ToolResult(
+                success=False,
+                output=f"Visual mouse click automation is not implemented on {adapter.os_name} yet.",
+                error="Native UI automation unsupported on current platform.",
+                verified=False,
+            )
         fg = adapter.get_foreground_window()
         fg_app = str((fg or {}).get("app_name", ""))
         if fg_app and args.expected_app_name.lower() not in fg_app.lower():
@@ -162,9 +169,7 @@ def register_vision_tools(
                 verified=False,
             )
 
-        from jarvis.platform.adapters import MacOSPlatformAdapter
-
-        sx, sy = MacOSPlatformAdapter.image_to_screen_coords(args.norm_x, args.norm_y, last_obs.capture_bounds)
+        sx, sy = adapter.image_to_screen_coords(args.norm_x, args.norm_y, last_obs.capture_bounds)
 
         def _click_quartz() -> None:
             import Quartz

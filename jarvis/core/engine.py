@@ -181,13 +181,27 @@ _DIRECT_APP_OPEN_RE = re.compile(
     r"(?:(?:i\s+(?:said|meant|want|need|would\s+like)\s+(?:you\s+)?(?:(?:to|two)\s+)?)|"
     r"(?:can|could|would|will)\s+you\s+(?:please\s+)?|"
     r"go\s+ahead\s+and\s+)?"
-    r"(?P<verb>open|launch|start|switch\s+to)\s+"
-    r"(?:up\s+)?(?:the\s+|my\s+|a\s+|an\s+)?"
+    r"(?P<verb>open|launch|start|switch\s+to|bring\s+back|restore|minimize|minimise|maximize|maximise|close|quit)\s+"
+    r"(?:up\s+)?(?:a\s+new\s+window\s+(?:of|for)\s+|the\s+|my\s+|a\s+|an\s+)?"
     r"(?P<pre_app>(?:application|app\s+(?:called|named))\s+(?:called\s+|named\s+)?)?"
     r"(?P<target>[a-zA-Z0-9][a-zA-Z0-9\s._&+'-]{0,60}?)"
     r"(?:\s+(?P<explicit_app>app|application))?"
-    r"(?:\s+(?:for\s+me|on\s+my\s+mac(?:book)?|in\s+my\s+laptop|please|now))?"
+    r"(?:\s+(?:for\s+me|on\s+my\s+mac(?:book)?|on\s+(?:my\s+)?windows|in\s+my\s+laptop|please|now))?"
     r"[.!?]*$",
+    re.IGNORECASE,
+)
+
+_HINGLISH_APP_CMD_RE = re.compile(
+    r"^(?:(?:please|jarvis|friday|bhai|yaar)\s+)*"
+    r"(?P<target>[a-zA-Z0-9][a-zA-Z0-9\s._&+'-]{0,50}?)"
+    r"(?:\s+(?P<explicit_app>app|application))?\s+"
+    r"(?P<verb>kholo|chalao|open\s+karo|launch\s+karo|chalu\s+karo|shuru\s+karo|band\s+karo|close\s+karo)"
+    r"[.!?]*$",
+    re.IGNORECASE,
+)
+
+_LIST_RUNNING_APPS_RE = re.compile(
+    r"^(?:which|what)\s+(?:apps?|applications|programs)\s+are\s+(?:currently\s+)?(?:running|open)\??$",
     re.IGNORECASE,
 )
 
@@ -258,21 +272,41 @@ _NON_APP_TARGET_WORDS = frozenset(
 
 
 def extract_app_launch_request(text: str) -> Optional[Tuple[str, bool, str]]:
-    """Extract (target_name, had_explicit_app_word, action) for single-intent app launch/switch requests."""
+    """Extract (target_name, had_explicit_app_word, action) for single-intent app launch & lifecycle requests."""
     cleaned = " ".join(text.strip().split())
     if not cleaned or len(cleaned) > 120:
         return None
     if any(tok in cleaned for tok in ("/", "~", "http://", "https://", "www.")):
         return None
 
+    if _LIST_RUNNING_APPS_RE.match(cleaned):
+        return "running", True, "list"
+
     m = _DIRECT_APP_OPEN_RE.match(cleaned)
+    hinglish = False
+    if not m:
+        m = _HINGLISH_APP_CMD_RE.match(cleaned)
+        hinglish = m is not None
     if not m:
         return None
 
-    verb_low = m.group("verb").lower().strip()
-    action = "switch" if verb_low.startswith("switch") else "open"
+    verb_low = " ".join(m.group("verb").lower().split())
+    if verb_low in ("switch to", "bring back"):
+        action = "switch"
+    elif verb_low in ("minimize", "minimise"):
+        action = "minimize"
+    elif verb_low in ("maximize", "maximise"):
+        action = "maximize"
+    elif verb_low == "restore":
+        action = "restore"
+    elif verb_low in ("close", "quit", "band karo", "close karo"):
+        action = "close"
+    else:
+        action = "open"
+
     target = " ".join((m.group("target") or "").split()).strip()
-    explicit_app = bool(m.group("explicit_app") or m.group("pre_app"))
+    pre_app = "" if hinglish else (m.group("pre_app") or "")
+    explicit_app = bool(m.group("explicit_app") or pre_app or hinglish)
     if not target:
         return None
 
@@ -283,9 +317,9 @@ def extract_app_launch_request(text: str) -> Optional[Tuple[str, bool, str]]:
         target = target_no_suffix
 
     low = target.lower()
-    if low in _NON_APP_TARGET_WORDS:
+    if low in _NON_APP_TARGET_WORDS and not (action == "switch" and low in ("browser", "my browser")):
         return None
-    if any(sep in f" {low} " for sep in (" in ", " inside ", " with ", " and ", " then ")):
+    if any(sep in f" {low} " for sep in (" in ", " inside ", " with ", " and ", " then ", " aur ")):
         return None
 
     # Avoid hijacking bare domain lookups such as "open youtube.com" or "open github.io"
@@ -308,40 +342,40 @@ def extract_audio_display_request(text: str) -> Optional[Dict[str, Any]]:
 
     pct_match = re.search(r"\b(\d{1,3})\s*(?:%|percent)?\b", low)
     pct_val = max(0, min(100, int(pct_match.group(1)))) if pct_match else None
-    is_relative_by = bool(re.search(r"\bby\s+\d{1,3}\s*(?:%|percent)?\b", low))
+    is_relative_by = bool(re.search(r"\b(?:by|thod[ai])\s+", low))
 
     if "brightness" in low or re.search(r"\b(dim|brighten)\s+(the\s+)?screen\b", low):
-        if re.search(r"\b(what(?:'s| is)|check|get|current)\b", low):
+        if re.search(r"\b(what(?:'s| is)|check|get|current|kitni)\b", low):
             return {"action": "get_brightness"}
-        if pct_val is not None and not is_relative_by and re.search(
-            r"\b(set|change|make|adjust|put|to|at|increase|raise|decrease|lower|reduce|brightness)\b",
+        if pct_val is not None and not re.search(r"\bby\s+\d{1,3}\b", low) and re.search(
+            r"\b(set|change|make|adjust|put|to|at|increase|raise|decrease|reduce|lower|brightness|kar\s*do|karo)\b",
             low,
         ):
             return {"action": "set_brightness", "level": pct_val}
-        if re.search(r"\b(increase|raise|turn\s+up|up|higher|brighter|brighten)\b", low):
+        if re.search(r"\b(increase|raise|turn\s+up|up|higher|brighter|brighten|badha[oe]?)\b", low):
             return {"action": "brightness_up", **({"level": pct_val} if pct_val is not None else {})}
-        if re.search(r"\b(decrease|lower|reduce|turn\s+down|down|dimmer|dim)\b", low):
+        if re.search(r"\b(decrease|lower|reduce|turn\s+down|down|dimmer|dim|kam\s*(?:kar\s*(?:do|o)|karo))\b", low):
             return {"action": "brightness_down", **({"level": pct_val} if pct_val is not None else {})}
         if re.search(r"\b(max|full)\b", low):
             return {"action": "set_brightness", "level": 100}
         if re.search(r"\b(min|minimum)\b", low):
             return {"action": "set_brightness", "level": 5}
 
-    if "volume" in low or low in ("mute", "unmute", "mute audio", "unmute audio", "mute sound", "unmute sound", "louder", "quieter"):
+    if "volume" in low or low in ("mute", "unmute", "mute audio", "unmute audio", "mute sound", "unmute sound", "louder", "quieter") or re.search(r"\b(?:unmute|mute)\s+(?:the\s+|my\s+)?(?:laptop|pc|computer|speakers|audio|sound)\b", low):
         if re.search(r"\bunmute\b", low):
             return {"action": "unmute"}
         if re.search(r"\bmute\b", low):
             return {"action": "mute"}
-        if re.search(r"\b(what(?:'s| is)|check|get|current)\b", low):
+        if re.search(r"\b(what(?:'s| is)|check|get|current|kitn[ai])\b", low):
             return {"action": "get_volume"}
-        if pct_val is not None and not is_relative_by and re.search(
-            r"\b(set|change|make|adjust|put|to|at|increase|raise|decrease|lower|reduce|volume)\b",
+        if pct_val is not None and not re.search(r"\bby\s+\d{1,3}\b", low) and re.search(
+            r"\b(set|change|make|adjust|put|to|at|increase|raise|decrease|reduce|lower|volume|kar\s*do|karo)\b",
             low,
         ):
             return {"action": "set_volume", "level": pct_val}
-        if re.search(r"\b(increase|raise|turn\s+up|up|higher|louder|boost)\b", low):
+        if re.search(r"\b(increase|raise|turn\s+up|up|higher|louder|boost|badha[oe]?)\b", low):
             return {"action": "volume_up", **({"level": pct_val} if pct_val is not None else {})}
-        if re.search(r"\b(decrease|lower|reduce|turn\s+down|down|quieter|softer)\b", low):
+        if re.search(r"\b(decrease|lower|reduce|turn\s+down|down|quieter|softer|kam\s*(?:kar\s*(?:do|o)|karo))\b", low):
             return {"action": "volume_down", **({"level": pct_val} if pct_val is not None else {})}
         if re.search(r"\b(max|full)\b", low):
             return {"action": "set_volume", "level": 100}
@@ -356,10 +390,11 @@ def extract_system_connectivity_request(text: str) -> Optional[Dict[str, str]]:
         return None
     low = cleaned.lower().rstrip(".!?")
 
-    if any(w in low for w in ("how do ", "how to ", "explain ", "what is ", "open ")):
-        # Do not hijack "open bluetooth" / "open system settings" unless explicit toggle below
-        if any(w in low for w in ("how do ", "how to ", "explain ", "what is ")):
-            return None
+    if any(w in low for w in ("how do ", "how to ", "explain ", "what is ")):
+        return None
+    # "Open Wi-Fi settings" / "Open Bluetooth settings" belongs to Settings URI handler, not radio toggle
+    if re.search(r"\bsettings?\b", low):
+        return None
 
     feature: Optional[str] = None
     if re.search(r"\b(?:bluetooth|blue\s*tooth)\b", low):
@@ -401,12 +436,131 @@ def extract_system_connectivity_request(text: str) -> Optional[Dict[str, str]]:
             return {"feature": "dark_mode", "action": "on"}
         return None
 
-    if re.search(r"\b(status|check|is\s+(?:it|bluetooth|wi-?fi|wifi))\b", low):
+    if feature == "bluetooth" and re.search(r"\b(which|what|list)\b.*\bdevices?\b", low):
+        return {"feature": "bluetooth", "action": "devices"}
+    if re.search(r"\b(status|check|am\s+i\s+connected|which\s+wi-?fi|is\s+(?:it|bluetooth|wi-?fi|wifi))\b", low):
         return {"feature": feature, "action": "status"}
-    if re.search(r"\b(turn\s+off|disable|disconnect|switch\s+off|shut\s+off|off)\b", low):
+    if re.search(r"\b(turn\s+off|disable|disconnect|switch\s+off|shut\s+off|band\s+kar(?:o|\s+do)|off\s+kar(?:o|\s+do)|off)\b", low):
         return {"feature": feature, "action": "off"}
-    if re.search(r"\b(turn\s+on|enable|connect|switch\s+on|activate|start|on)\b", low):
+    if re.search(r"\b(turn\s+on|enable|connect|switch\s+on|activate|start|chalu\s+kar(?:o|\s+do)|on\s+kar(?:o|\s+do)|on)\b", low):
         return {"feature": feature, "action": "on"}
+    return None
+
+
+def extract_system_info_request(text: str) -> Optional[Dict[str, Any]]:
+    """Parse single-intent battery, RAM, processor, GPU, acceleration, Ollama, storage, and uptime queries."""
+    cleaned = " ".join(text.strip().split())
+    if not cleaned or len(cleaned) > 140:
+        return None
+    low = cleaned.lower().rstrip(".!?")
+    if any(w in low for w in ("how do ", "how to ", "explain ", "open ", "settings")):
+        return None
+    if re.search(r"\bbattery\b", low) and re.search(
+        r"\b(how|what|is|check|remaining|charging|last|percent|kitni|bachi|status)\b", low
+    ):
+        return {"focus": "battery"}
+    if re.search(r"\bollama\b", low) and re.search(r"\b(is|running|status|check|chalu|available)\b", low):
+        return {"focus": "ollama"}
+    if re.search(r"\bgpu\s+acceleration|hardware\s+acceleration|metal|cuda\b", low) and re.search(
+        r"\b(does|is|support|available|have|has|check|kaunsa|hai)\b", low
+    ):
+        return {"focus": "acceleration"}
+    if re.search(r"\b(?:gpu|graphics\s+card|graphics\s+processor|vram)\b", low) and re.search(
+        r"\b(which|what|do\s+i|am\s+i|have|using|check|kaunsa|hai)\b", low
+    ):
+        return {"focus": "gpu"}
+    if re.search(r"\b(?:processor|cpu|chip)\b", low) and not "usage" in low and re.search(
+        r"\b(which|what|does|do\s+i|have|using|kaunsa|hai)\b", low
+    ):
+        return {"focus": "processor"}
+    if re.search(r"\b(?:ram|memory)\b", low) and re.search(
+        r"\b(how\s+much|what(?:'s| is)|do\s+i\s+have|available|free|kitni|kitna|hai)\b", low
+    ):
+        return {"focus": "memory"}
+    if re.search(r"\b(ram|memory|storage|disk\s+space|cpu\s+usage|uptime|running)\b", low) and re.search(
+        r"\b(how\s+much|how\s+long|what(?:'s| is)|check|available|remaining|free|usage|kitni|kitna)\b",
+        low,
+    ):
+        if "applications" in low or "apps" in low:
+            return None
+        return {"focus": "all"}
+    return None
+
+
+def extract_power_action_request(text: str) -> Optional[Dict[str, str]]:
+    """Parse single-intent lock, sleep, sign-out, restart, and shutdown requests."""
+    cleaned = " ".join(text.strip().split())
+    if not cleaned or len(cleaned) > 90:
+        return None
+    low = cleaned.lower().rstrip(".!?")
+    if any(w in low for w in ("how do ", "how to ", "explain ", "when ", "settings")):
+        return None
+    if re.search(r"\b(?:lock\s+(?:the\s+|my\s+)?(?:screen|laptop|computer|pc|workstation|system)|(?:laptop|computer|pc|screen)\s+lock\s+kar(?:\s+do|o))\b", low):
+        return {"action": "lock_screen"}
+    if re.search(r"\b(?:sign\s+out|log\s+off|logout)\b", low):
+        return {"action": "sign_out"}
+    if re.search(r"\b(?:restart|reboot)\s+(?:the\s+|my\s+)?(?:laptop|computer|pc|system|mac)\b", low):
+        return {"action": "restart"}
+    if re.search(r"\b(?:shut\s*down|power\s+off|turn\s+off)\s+(?:the\s+|my\s+)?(?:laptop|computer|pc|system|mac)\b", low):
+        return {"action": "shutdown"}
+    if re.search(r"\b(?:put\s+(?:the\s+|my\s+)?(?:laptop|computer|pc|display|screen|system)\s+to\s+sleep|sleep\s+(?:my\s+|the\s+)?(?:laptop|computer|pc|display))\b", low):
+        return {"action": "sleep_display" if "display" in low or "screen" in low else "sleep"}
+    return None
+
+
+def extract_screenshot_request(text: str) -> Optional[Dict[str, Any]]:
+    """Parse user-initiated screenshot capture requests (no continuous capture)."""
+    cleaned = " ".join(text.strip().split())
+    if not cleaned or len(cleaned) > 120:
+        return None
+    low = cleaned.lower().rstrip(".!?")
+    if any(w in low for w in ("how do ", "how to ", "explain ")):
+        return None
+    if not re.search(r"\b(?:screenshot|screen\s*shot)\b|\bcapture\s+(?:this\s+window|screen|desktop|display)\b", low):
+        return None
+    mode = "primary"
+    if re.search(r"\bthis\s+window|active\s+window\b", low):
+        mode = "active_window"
+    elif re.search(r"\bfull\s+desktop|all\s+displays|all\s+screens\b", low):
+        mode = "full_desktop"
+    directory = None
+    if re.search(r"\bpictures\b", low):
+        directory = "Pictures"
+    elif re.search(r"\bdocuments\b", low):
+        directory = "Documents"
+    elif re.search(r"\bdesktop\b", low):
+        directory = "Desktop"
+    out: Dict[str, Any] = {"mode": mode}
+    if directory:
+        out["directory"] = directory
+    return out
+
+
+def extract_settings_page_request(text: str) -> Optional[Dict[str, str]]:
+    """Match requests to open a specific allowlisted OS Settings page."""
+    cleaned = " ".join(text.strip().split())
+    if not cleaned or len(cleaned) > 90:
+        return None
+    low = cleaned.lower().rstrip(".!?")
+    if not re.search(r"\b(?:open|show|launch|go\s+to)\b", low) or "setting" not in low:
+        return None
+    mapping = (
+        ("windows_update", ("windows update", "update settings")),
+        ("wifi", ("wi-fi", "wifi", "network")),
+        ("bluetooth", ("bluetooth",)),
+        ("display", ("display", "brightness", "screen")),
+        ("sound", ("sound", "audio", "volume")),
+        ("battery", ("battery",)),
+        ("power", ("power", "sleep")),
+        ("storage", ("storage", "disk")),
+        ("camera", ("camera", "webcam")),
+        ("microphone", ("microphone", "mic")),
+        ("accessibility", ("accessibility", "ease of access")),
+        ("apps", ("installed apps", "apps & features", "apps settings")),
+    )
+    for page_id, keywords in mapping:
+        if any(k in low for k in keywords):
+            return {"page": page_id}
     return None
 
 
@@ -614,10 +768,31 @@ class JarvisEngine:
         self.capabilities.task_executor = self.agent
         self.conversations = conversation_store or ConversationStore(db_path=settings.conversations_db_path)
         self.desktop_settings = DesktopSettingsStore(path=settings.desktop_settings_path)
+        from jarvis.core.permissions import PermissionManager
+
+        self.permissions = PermissionManager(
+            settings_store=self.desktop_settings,
+            revoke_callbacks={
+                "camera_enabled": self.camera.stop,
+                "screen_understanding_enabled": self.vision.screen.stop_session,
+            },
+        )
+        self.tools.permission_manager = self.permissions
         self.browser_diagnostics = BrowserDiagnosticsStore(
             path=Path(settings.desktop_settings_path).parent / "browser_diagnostics.json"
         )
         self.browser_activities = BrowserActivityRegistry()
+        if hasattr(self, "permissions"):
+            self.permissions.invalidate_cache()
+            if not getattr(cfg.privacy, "camera_enabled", True):
+                self.camera.stop()
+            if not getattr(cfg.privacy, "screen_understanding_enabled", True):
+                self.vision.screen.stop_session()
+            if not getattr(cfg.privacy, "voice_enabled", True) and self.capabilities.voice_input is not None:
+                vp = self.capabilities.voice_input
+                set_m = getattr(vp, "set_muted", None)
+                if callable(set_m):
+                    set_m(True)
         configure_browser_security_policy(self.desktop_settings.get)
         self.attachments = attachment_manager or AttachmentManager(
             base_dir=settings.attachments_dir,
@@ -660,6 +835,8 @@ class JarvisEngine:
         """Apply persisted AI/vision/privacy/mic settings cleanly onto runtime subsystems."""
         self.settings.ollama_model = cfg.ai.active_model
         self.ollama.model = cfg.ai.active_model
+        if getattr(cfg.ai, "vision_model", None):
+            self.settings.vision_model = str(cfg.ai.vision_model)
         self.settings.ollama_num_ctx = cfg.ai.num_ctx
         self.settings.ollama_num_predict = cfg.ai.num_predict
         self.settings.temperature = cfg.ai.temperature
@@ -682,6 +859,17 @@ class JarvisEngine:
             pass
         if hasattr(self, "web_search") and hasattr(cfg, "browser"):
             self.web_search.configured_provider = getattr(cfg.browser, "preferred_search_provider", "auto") or "auto"
+        if hasattr(self, "permissions"):
+            self.permissions.invalidate_cache()
+            if not getattr(cfg.privacy, "camera_enabled", True):
+                self.camera.stop()
+            if not getattr(cfg.privacy, "screen_understanding_enabled", True):
+                self.vision.screen.stop_session()
+            if not getattr(cfg.privacy, "voice_enabled", True) and self.capabilities.voice_input is not None:
+                vp = self.capabilities.voice_input
+                set_m = getattr(vp, "set_muted", None)
+                if callable(set_m):
+                    set_m(True)
         configure_browser_security_policy(self.desktop_settings.get)
         if self.capabilities.voice_input is not None:
             vp = self.capabilities.voice_input
@@ -764,6 +952,160 @@ class JarvisEngine:
         )
         # Best-effort LaunchAgent registration when toggled
         sync_launch_at_login(cfg.general.launch_at_login)
+
+    def _current_model_snapshot(self) -> Dict[str, Any]:
+        cfg = self.desktop_settings.get()
+        return {
+            "active_model": cfg.ai.active_model or self.settings.ollama_model,
+            "vision_model": cfg.ai.vision_model or self.settings.vision_model,
+            "embedding_model": cfg.ai.embedding_model or self.settings.memory_embedding_model,
+            "performance_profile": cfg.ai.performance_profile,
+            "selection_mode": cfg.ai.selection_mode,
+            "num_ctx": cfg.ai.num_ctx,
+            "tts_engine": cfg.voice.tts_engine,
+        }
+
+    async def get_model_recommendations(
+        self,
+        *,
+        force_refresh: bool = False,
+        performance_mode: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        from jarvis.core.model_selection import get_model_selector
+        from jarvis.platform.hardware import get_hardware_service
+
+        cfg = self.desktop_settings.get()
+        hw = await get_hardware_service().get_profile(
+            force_refresh=force_refresh,
+            ollama_client=self.ollama,
+            settings=self.settings,
+        )
+        emb_idx = self.memory.inspect_embedding_index() if hasattr(self.memory, "inspect_embedding_index") else None
+        mode = str(performance_mode or cfg.ai.performance_profile or "balanced")
+        if mode not in ("fast", "balanced", "maximum_intelligence"):
+            mode = "balanced"
+        current_map = {
+            "llm": cfg.ai.active_model or self.settings.ollama_model,
+            "asr": self.settings.whisper_model,
+            "tts": cfg.voice.tts_engine,
+            "vision": cfg.ai.vision_model or self.settings.vision_model,
+            "embeddings": cfg.ai.embedding_model or self.settings.memory_embedding_model,
+        }
+        return get_model_selector().recommend(
+            hw=hw,
+            performance_mode=mode,  # type: ignore[arg-type]
+            selection_mode=cfg.ai.selection_mode,
+            current_config=current_map,
+            embedding_index=emb_idx,
+        )
+
+    async def apply_model_configuration(self, requested: Dict[str, Any]) -> Dict[str, Any]:
+        """Validate, snapshot, apply, and verify new AI model selections with automatic rollback on failure."""
+        from jarvis.core.model_selection import get_model_selector
+        from jarvis.platform.hardware import get_hardware_service
+
+        selector = get_model_selector()
+        prev_snapshot = self._current_model_snapshot()
+        hw = await get_hardware_service().get_profile(
+            ollama_client=self.ollama,
+            settings=self.settings,
+        )
+        emb_idx = self.memory.inspect_embedding_index() if hasattr(self.memory, "inspect_embedding_index") else None
+
+        ok, msg, next_cfg = selector.validate_and_prepare_apply(
+            requested=requested,
+            hw=hw,
+            current_snapshot=prev_snapshot,
+            embedding_index=emb_idx,
+            allow_cooldown_bypass=bool(requested.get("manual_override", True)),
+        )
+        if not ok:
+            return {"applied": False, "rolled_back": False, "message": msg, "settings": self.desktop_settings.as_dict()}
+
+        ai_patch: Dict[str, Any] = {
+            "active_model": next_cfg["active_model"],
+            "performance_profile": next_cfg["performance_profile"],
+            "selection_mode": next_cfg["selection_mode"],
+            "vision_model": next_cfg["vision_model"],
+            "last_working_config": prev_snapshot,
+        }
+        if "num_ctx" in requested and isinstance(requested["num_ctx"], int):
+            ai_patch["num_ctx"] = requested["num_ctx"]
+
+        voice_patch: Dict[str, Any] = {}
+        if requested.get("tts_engine"):
+            voice_patch["tts_engine"] = requested["tts_engine"]
+        if next_cfg["performance_profile"] == "fast":
+            voice_patch.setdefault("performance_mode", "low_latency")
+        elif next_cfg["performance_profile"] == "maximum_intelligence":
+            voice_patch.setdefault("performance_mode", "max_quality")
+        else:
+            voice_patch.setdefault("performance_mode", "balanced")
+
+        patch_payload: Dict[str, Any] = {"ai": ai_patch}
+        if voice_patch:
+            patch_payload["voice"] = voice_patch
+
+        try:
+            updated_cfg = await self.desktop_settings.patch(patch_payload)
+            await self.apply_desktop_settings(updated_cfg)
+            # Lightweight readiness check (never loads heavy weights unless Ollama offline/missing fails explicitly)
+            if requested.get("verify_ollama_ready") and hw.ollama_status.reachable:
+                st = await self.ollama.check_health()
+                if not st.model_available:
+                    raise RuntimeError(f"Configured model '{next_cfg['active_model']}' failed readiness check.")
+            return {
+                "applied": True,
+                "rolled_back": False,
+                "message": "AI model configuration applied cleanly.",
+                "settings": updated_cfg.model_dump(),
+            }
+        except Exception as exc:
+            # Automatic rollback to last known working configuration
+            selector.mark_model_load_failed(str(next_cfg.get("active_model", "")))
+            rb_patch = {
+                "ai": {
+                    "active_model": prev_snapshot["active_model"],
+                    "vision_model": prev_snapshot.get("vision_model"),
+                    "performance_profile": prev_snapshot["performance_profile"],
+                    "selection_mode": prev_snapshot["selection_mode"],
+                    "num_ctx": prev_snapshot["num_ctx"],
+                },
+                "voice": {"tts_engine": prev_snapshot.get("tts_engine", "auto")},
+            }
+            restored = await self.desktop_settings.patch(rb_patch)
+            await self.apply_desktop_settings(restored)
+            return {
+                "applied": False,
+                "rolled_back": True,
+                "message": f"Configuration failed ({exc}); restored previous working configuration ({prev_snapshot['active_model']}).",
+                "settings": restored.model_dump(),
+            }
+
+    async def rollback_model_configuration(self) -> Dict[str, Any]:
+        """Restore the previously preserved working model configuration."""
+        cfg = self.desktop_settings.get()
+        prev = cfg.ai.last_working_config
+        if not isinstance(prev, dict) or not prev.get("active_model"):
+            return {"restored": False, "message": "No previous working model snapshot is stored yet."}
+        patch_payload: Dict[str, Any] = {
+            "ai": {
+                "active_model": prev["active_model"],
+                "vision_model": prev.get("vision_model"),
+                "performance_profile": prev.get("performance_profile", "balanced"),
+                "selection_mode": prev.get("selection_mode", "manual"),
+                "num_ctx": prev.get("num_ctx", cfg.ai.num_ctx),
+            }
+        }
+        if prev.get("tts_engine"):
+            patch_payload["voice"] = {"tts_engine": prev["tts_engine"]}
+        restored = await self.desktop_settings.patch(patch_payload)
+        await self.apply_desktop_settings(restored)
+        return {
+            "restored": True,
+            "message": f"Restored previous working configuration ({prev['active_model']}).",
+            "settings": restored.model_dump(),
+        }
 
     def _on_personality_changed(self, profile: PersonalityProfile) -> None:
         """Propagate active personality changes to voice/speech subsystems."""
@@ -898,6 +1240,7 @@ class JarvisEngine:
         """Gracefully release ONLY JARVIS-owned resources without touching personal browsers."""
         self.vision.screen.stop_session()
         self.camera.stop()
+        self.vision.screen.cleanup_scratch(max_age_seconds=0.0)
         self.gesture.set_enabled(False, cursor_enabled=False)
         for cancel_ev in list(self._active_research_cancels.values()):
             cancel_ev.set()
@@ -928,6 +1271,16 @@ class JarvisEngine:
         except Exception:
             pass
         await shutdown_browser_manager()
+        try:
+            self.permissions.invalidate_cache()
+        except Exception:
+            pass
+        try:
+            from jarvis.platform.hardware import get_hardware_service
+
+            get_hardware_service().invalidate_cache()
+        except Exception:
+            pass
         await self.timers.shutdown()
         await self.ollama.close()
 
@@ -1085,6 +1438,17 @@ class JarvisEngine:
         elif tool_name == "open_vscode" and arguments.get("project_path"):
             artifacts.append({"entity_type": "application", "display_name": "Visual Studio Code", "value": "Visual Studio Code"})
             artifacts.append({"entity_type": "file", "display_name": Path(str(arguments["project_path"])).name, "value": str(arguments["project_path"])})
+        elif tool_name in ("observe_screen", "analyze_image_file", "camera_observe") and isinstance(data, dict):
+            self.context_manager.record_visual_observation(
+                session_id,
+                source=str(data.get("source") or ("camera" if tool_name == "camera_observe" else "screen")),
+                summary=str(data.get("summary") or ""),
+                ocr_text=str(data.get("ocr_text") or ""),
+                errors_detected=data.get("errors_detected") or [],
+                app_name=str(data.get("app_name") or ""),
+                window_title=str(data.get("window_title") or ""),
+                route_used=str(data.get("route_used") or "ocr"),
+            )
         if artifacts:
             self.context_manager.record_assistant_turn(session_id, "", tools_used=[tool_name], artifacts=artifacts)
 
@@ -3533,7 +3897,7 @@ class JarvisEngine:
                     return err_reply, ["system_audio_display"], err_approval
                 assert t_res is not None
                 if not t_res.success:
-                    return f"Couldn't update that, {addr}: {t_res.output}", ["system_audio_display"], None
+                    return f"{t_res.output}", ["system_audio_display"], None
                 return f"{t_res.output}", ["system_audio_display"], None
 
         # 1b. Wi-Fi / Bluetooth / AirDrop / Dark Mode
@@ -3554,8 +3918,93 @@ class JarvisEngine:
                     return err_reply, ["system_connectivity"], err_approval
                 assert t_res is not None
                 if not t_res.success:
-                    return f"Couldn't update {sc_args['feature']}: {t_res.output}", ["system_connectivity"], None
+                    return f"{t_res.output}", ["system_connectivity"], None
                 return f"{t_res.output}", ["system_connectivity"], None
+
+        # 1c. System, Battery & Hardware Intelligence Queries (deterministic, zero LLM overhead)
+        if self.tools.get("get_system_info") is not None:
+            si_args = extract_system_info_request(cleaned_message)
+            if si_args is not None:
+                focus_val = str(si_args.get("focus") or "all").lower()
+                if focus_val in ("processor", "memory", "ram", "gpu", "acceleration", "ollama", "hardware"):
+                    from jarvis.platform.hardware import format_hardware_answer, get_hardware_service
+
+                    hw = await get_hardware_service().get_profile(
+                        ollama_client=self.ollama,
+                        settings=self.settings,
+                    )
+                    return format_hardware_answer(hw, focus=focus_val), ["get_system_info"], None
+                t_res, err_reply, err_approval = await self._run_direct_tool(
+                    tool_name="get_system_info",
+                    arguments=si_args,
+                    session_id=session_id,
+                    identity=identity,
+                    temporary=temporary,
+                    approval_id=approval_id,
+                    on_tool_status=on_tool_status,
+                    status_label="Checking system status...",
+                )
+                if err_reply is not None:
+                    return err_reply, ["get_system_info"], err_approval
+                assert t_res is not None
+                return f"{t_res.output}", ["get_system_info"], None
+
+        # 1d. User-requested Screenshot Capture
+        if self.tools.get("capture_screenshot") is not None:
+            ss_args = extract_screenshot_request(cleaned_message)
+            if ss_args is not None:
+                t_res, err_reply, err_approval = await self._run_direct_tool(
+                    tool_name="capture_screenshot",
+                    arguments=ss_args,
+                    session_id=session_id,
+                    identity=identity,
+                    temporary=temporary,
+                    approval_id=approval_id,
+                    on_tool_status=on_tool_status,
+                    status_label="Capturing screenshot...",
+                )
+                if err_reply is not None:
+                    return err_reply, ["capture_screenshot"], err_approval
+                assert t_res is not None
+                return f"{t_res.output}", ["capture_screenshot"], None
+
+        # 1e. Power & Session Actions (confirmation-gated for restart/shutdown/sign_out)
+        if self.tools.get("power_action") is not None:
+            pw_args = extract_power_action_request(cleaned_message)
+            if pw_args is not None:
+                t_res, err_reply, err_approval = await self._run_direct_tool(
+                    tool_name="power_action",
+                    arguments=pw_args,
+                    session_id=session_id,
+                    identity=identity,
+                    temporary=temporary,
+                    approval_id=approval_id,
+                    on_tool_status=on_tool_status,
+                    status_label=f"Preparing {pw_args['action'].replace('_', ' ')}...",
+                )
+                if err_reply is not None:
+                    return err_reply, ["power_action"], err_approval
+                assert t_res is not None
+                return f"{t_res.output}", ["power_action"], None
+
+        # 1f. Allowlisted System Settings URIs / Panes
+        if self.tools.get("open_system_settings") is not None:
+            cfg_args = extract_settings_page_request(cleaned_message)
+            if cfg_args is not None:
+                t_res, err_reply, err_approval = await self._run_direct_tool(
+                    tool_name="open_system_settings",
+                    arguments=cfg_args,
+                    session_id=session_id,
+                    identity=identity,
+                    temporary=temporary,
+                    approval_id=approval_id,
+                    on_tool_status=on_tool_status,
+                    status_label="Opening Settings...",
+                )
+                if err_reply is not None:
+                    return err_reply, ["open_system_settings"], err_approval
+                assert t_res is not None
+                return f"{t_res.output}", ["open_system_settings"], None
 
         # 2. Timers & Alarms
         if self.tools.get("manage_timer_alarm") is not None:
@@ -3730,7 +4179,7 @@ class JarvisEngine:
                 assert t_res is not None
                 return t_res.output, ["browser_interact"], None
 
-        # 3. Installed macOS Applications
+        # 3. Installed Applications (delegated via active PlatformAdapter + fast native path)
         if self.tools.get("manage_application") is None:
             return None
 
@@ -3739,6 +4188,105 @@ class JarvisEngine:
             return None
 
         candidate, explicit_app_hint, action = parsed
+        from jarvis.platform import get_platform_adapter
+
+        adapter = get_platform_adapter()
+        if adapter.os_family == "windows":
+            from jarvis.platform.windows_apps import (
+                DEFAULT_WINDOWS_APP_ALIASES,
+                clean_windows_app_query,
+                get_windows_app_controller,
+                resolve_windows_app,
+            )
+
+            if action == "list":
+                t_res, err_reply, err_approval = await self._run_direct_tool(
+                    tool_name="manage_application",
+                    arguments={"action": "list"},
+                    session_id=session_id,
+                    identity=identity,
+                    temporary=temporary,
+                    approval_id=approval_id,
+                    on_tool_status=on_tool_status,
+                    status_label="Listing running Windows apps...",
+                )
+                if err_reply is not None:
+                    return err_reply, ["manage_application"], err_approval
+                assert t_res is not None
+                return t_res.output, ["manage_application"], None
+
+            target_name = candidate
+            low_cand = clean_windows_app_query(candidate).lower()
+            is_semantic_browser = low_cand in ("browser", "my browser", "web browser")
+            if not is_semantic_browser:
+                win_ctrl = get_windows_app_controller()
+                res = await asyncio.to_thread(
+                    resolve_windows_app,
+                    candidate,
+                    index=win_ctrl.index,
+                    allow_fuzzy=True,
+                    refresh_on_miss=True,
+                    explicit_app_hint=explicit_app_hint,
+                )
+                if res.ambiguous_candidates:
+                    return res.reason, [], None
+                if res.matched is None:
+                    if not explicit_app_hint and low_cand not in DEFAULT_WINDOWS_APP_ALIASES and action == "open":
+                        return None
+                    sug = f" Closest matches: {', '.join(res.suggestions)}." if res.suggestions else ""
+                    return f"I couldn't find {candidate} on this computer, {addr}.{sug}", [], None
+                target_name = res.matched.name
+
+            new_win_req = bool(re.search(r"\bnew\s+window\b", cleaned_message, re.IGNORECASE))
+            args: Dict[str, Any] = {"action": action, "app_name": target_name}
+            if new_win_req:
+                args["new_window"] = True
+            t_res, err_reply, err_approval = await self._run_direct_tool(
+                tool_name="manage_application",
+                arguments=args,
+                session_id=session_id,
+                identity=identity,
+                temporary=temporary,
+                approval_id=approval_id,
+                on_tool_status=on_tool_status,
+                status_label=f"Running manage_application ({target_name})...",
+            )
+            if err_reply is not None:
+                return err_reply, ["manage_application"], err_approval
+            assert t_res is not None
+            return t_res.output, ["manage_application"], None
+
+        if adapter.os_family != "macos":
+            if not self.tools.is_tool_platform_supported("manage_application"):
+                if not explicit_app_hint and adapter.supports_capability("app_launch") is False:
+                    from jarvis.tools.macos import _APP_ALIAS_MAP
+
+                    if candidate.strip().lower() not in _APP_ALIAS_MAP:
+                        return None
+                op_res = await (
+                    adapter.close_app(candidate)
+                    if action == "close"
+                    else adapter.launch_app(candidate, action=action)
+                )
+                return op_res.message, [], None
+            return None
+
+        if action == "list":
+            t_res, err_reply, err_approval = await self._run_direct_tool(
+                tool_name="manage_application",
+                arguments={"action": "list"},
+                session_id=session_id,
+                identity=identity,
+                temporary=temporary,
+                approval_id=approval_id,
+                on_tool_status=on_tool_status,
+                status_label="Listing running applications...",
+            )
+            if err_reply is not None:
+                return err_reply, ["manage_application"], err_approval
+            assert t_res is not None
+            return t_res.output, ["manage_application"], None
+
         resolved = await asyncio.to_thread(
             resolve_macos_app,
             candidate,

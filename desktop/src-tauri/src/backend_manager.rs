@@ -44,6 +44,21 @@ fn terminate_child_gracefully(child: &mut Child) {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        let pid = child.id();
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        for _ in 0..15 {
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -83,36 +98,91 @@ fn generate_session_token() -> String {
             return bytes.iter().map(|b| format!("{:02x}", b)).collect();
         }
     }
+    // Cross-platform fallback (e.g., Windows without /dev/urandom) using SplitMix64 mixing
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("jarvis-{:x}-{}", nanos, std::process::id())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15);
+    let pid = std::process::id() as u64;
+    let stack_addr = (&bytes as *const [u8; 24]) as usize as u64;
+    let mut seed = nanos ^ (pid.wrapping_mul(0xbf58_476d_1ce4_e5b9)) ^ stack_addr;
+    for chunk in bytes.chunks_exact_mut(8) {
+        seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        chunk.copy_from_slice(&z.to_le_bytes());
+    }
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
 fn user_app_support_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
     if let Ok(home) = std::env::var("HOME") {
-        #[cfg(target_os = "macos")]
         return PathBuf::from(&home)
             .join("Library")
             .join("Application Support")
             .join("JARVIS");
-        #[cfg(not(target_os = "macos"))]
-        return PathBuf::from(&home).join(".local").join("share").join("jarvis");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            if !appdata.trim().is_empty() {
+                return PathBuf::from(appdata).join("JARVIS");
+            }
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            if !profile.trim().is_empty() {
+                return PathBuf::from(profile)
+                    .join("AppData")
+                    .join("Roaming")
+                    .join("JARVIS");
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            if !xdg.trim().is_empty() {
+                return PathBuf::from(xdg).join("jarvis");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(&home).join(".local").join("share").join("jarvis");
+        }
     }
     std::env::temp_dir().join("jarvis-data")
 }
 
 fn user_logs_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
     if let Ok(home) = std::env::var("HOME") {
-        #[cfg(target_os = "macos")]
         return PathBuf::from(&home).join("Library").join("Logs").join("JARVIS");
-        #[cfg(not(target_os = "macos"))]
-        return PathBuf::from(&home)
-            .join(".local")
-            .join("share")
-            .join("jarvis")
-            .join("logs");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            if !local.trim().is_empty() {
+                return PathBuf::from(local).join("JARVIS").join("Logs");
+            }
+        }
+        return user_app_support_dir().join("Logs");
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Ok(xdg_state) = std::env::var("XDG_STATE_HOME") {
+            if !xdg_state.trim().is_empty() {
+                return PathBuf::from(xdg_state).join("jarvis").join("logs");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(&home)
+                .join(".local")
+                .join("share")
+                .join("jarvis")
+                .join("logs");
+        }
     }
     std::env::temp_dir().join("jarvis-logs")
 }
@@ -193,11 +263,22 @@ fn locate_dev_python(repo_root: &Path) -> PathBuf {
             return PathBuf::from(explicit);
         }
     }
-    let venv_unix = repo_root.join(".venv").join("bin").join("python");
-    if venv_unix.is_file() {
-        return venv_unix;
+    #[cfg(target_os = "windows")]
+    {
+        let venv_win = repo_root.join(".venv").join("Scripts").join("python.exe");
+        if venv_win.is_file() {
+            return venv_win;
+        }
+        return PathBuf::from("python");
     }
-    PathBuf::from("python3")
+    #[cfg(not(target_os = "windows"))]
+    {
+        let venv_unix = repo_root.join(".venv").join("bin").join("python");
+        if venv_unix.is_file() {
+            return venv_unix;
+        }
+        PathBuf::from("python3")
+    }
 }
 
 fn resolve_backend_target() -> Option<ResolvedBackendTarget> {

@@ -73,8 +73,8 @@ _CAPABILITY_SIGNALS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         "system",
         "macos_control",
         re.compile(
-            r"\b(?:spotify|chrome|safari|vscode|application|app|volume|brightness|bluetooth|"
-            r"wifi|wi-fi|timer|alarm|documents\s+folder|downloads\s+folder|organize|trash|kholo|"
+            r"\b(?:spotify|chrome|safari|vscode|calculator|battery|application|app|volume|brightness|bluetooth|"
+            r"wifi|wi-fi|timer|alarm|downloads(?:\s+folder)?|documents(?:\s+folder)?|organize|trash|kholo|"
             r"band\s+karo|chalu\s+karo)\b|खोलो|बंद\s+करो|टाइमर",
             re.IGNORECASE,
         ),
@@ -166,7 +166,10 @@ def select_best_agent_for_capability(
         if required_tool:
             if required_tool not in ag.allowed_tools:
                 continue
-            if tool_registry is not None and tool_registry.get(required_tool) is None:
+            if tool_registry is not None and (
+                tool_registry.get(required_tool) is None
+                or not tool_registry.is_tool_platform_supported(required_tool)
+            ):
                 continue
         filtered.append(ag)
 
@@ -195,7 +198,10 @@ def find_fallback_agent_for_step(
         excluded_ids.add(step.assigned_agent)
 
     if step.tool_name:
-        if tool_registry is not None and tool_registry.get(step.tool_name) is None:
+        if tool_registry is not None and (
+            tool_registry.get(step.tool_name) is None
+            or not tool_registry.is_tool_platform_supported(step.tool_name)
+        ):
             return None
         owners = [
             ag
@@ -308,6 +314,12 @@ class HybridTaskRouter:
                 for pr in preferred_roles:
                     ag = self.agent_registry.get(pr)
                     if ag is not None and ag.enabled:
+                        if (
+                            self.tool_registry is not None
+                            and cap == "macos_control"
+                            and not self.tool_registry.is_tool_platform_supported("manage_application")
+                        ):
+                            continue
                         chosen = ag.agent_id
                         break
                 if chosen is None:

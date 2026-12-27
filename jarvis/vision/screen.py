@@ -1,9 +1,10 @@
-"""macOS Screen Awareness: bounded capture, Retina/multi-display mapping, and sensitive-app exclusion."""
+"""Cross-Platform Screen Awareness: bounded capture, multi-display/DPI mapping, and scope-preserving privacy controls."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -13,6 +14,7 @@ import numpy as np
 from PIL import Image
 
 from jarvis.platform import get_platform_adapter
+from jarvis.platform.vision_backend import check_screen_permission_status
 from jarvis.vision.models import CaptureMode, ScreenCaptureResult
 
 logger = logging.getLogger("jarvis.vision.screen")
@@ -26,11 +28,12 @@ _SENSITIVE_TITLE_KEYWORDS = (
     "keychain",
     "1password",
     "bitwarden",
+    "credential",
 )
 
 
 class ScreenObserver:
-    """Manages local, permission-aware screen capture and lightweight change detection."""
+    """Manages local, permission-aware screen capture across macOS, Windows, and Linux."""
 
     def __init__(
         self,
@@ -108,6 +111,23 @@ class ScreenObserver:
                 return new_size
             return (w, h)
 
+    def cleanup_scratch(self, *, max_age_seconds: float = 300.0) -> int:
+        """Delete stale temporary vision files cleanly."""
+        removed = 0
+        now = time.time()
+        if not self.scratch_dir.is_dir():
+            return 0
+        for item in self.scratch_dir.iterdir():
+            if not item.is_file():
+                continue
+            try:
+                if (now - item.stat().st_mtime) >= max_age_seconds:
+                    item.unlink(missing_ok=True)
+                    removed += 1
+            except OSError:
+                continue
+        return removed
+
     def has_meaningful_change(self, image_path: Path) -> bool:
         """Detect meaningful screen changes via 64x64 grayscale L1 diff without invoking any LLM."""
         try:
@@ -127,6 +147,24 @@ class ScreenObserver:
             return True
         return False
 
+    def _resolve_target_window(
+        self,
+        adapter: Any,
+        mode: CaptureMode,
+        window_id: Optional[int],
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        if mode == CaptureMode.SELECTED_WINDOW:
+            if window_id is None:
+                return None, "Please specify which window should be captured."
+            for w in adapter.list_windows():
+                if int(w.get("window_id", 0)) == int(window_id):
+                    return w, None
+            return None, f"Requested window ({window_id}) is no longer visible (preserving scope; not capturing desktop)."
+        if mode == CaptureMode.ACTIVE_WINDOW:
+            fg = adapter.get_foreground_window()
+            return fg, None
+        return None, None
+
     async def capture(
         self,
         mode: CaptureMode = CaptureMode.ACTIVE_WINDOW,
@@ -135,33 +173,34 @@ class ScreenObserver:
         display_index: int = 0,
         region: Optional[Tuple[int, int, int, int]] = None,
     ) -> ScreenCaptureResult:
-        """Capture screen, active/selected window, or region locally on macOS."""
+        """Capture screen, active/selected window, display, or region locally on macOS, Windows, or Linux."""
         adapter = get_platform_adapter()
-        perms = adapter.check_vision_permissions()
-        had_preflight = bool(perms.get("screen_recording", True))
-        if adapter.supports_native_automation() and not had_preflight:
-            try:
-                import Quartz
+        os_family = adapter.os_family
 
-                if hasattr(Quartz, "CGRequestScreenCaptureAccess"):
-                    Quartz.CGRequestScreenCaptureAccess()
-            except Exception:
-                pass
+        if os_family == "macos":
+            perms = adapter.check_vision_permissions()
+            had_preflight = bool(perms.get("screen_recording", True))
+            if adapter.supports_native_automation() and not had_preflight:
+                try:
+                    import Quartz
 
-        fg = adapter.get_foreground_window()
-        app_name = str((fg or {}).get("app_name", ""))
-        window_title = str((fg or {}).get("window_title", ""))
+                    if hasattr(Quartz, "CGRequestScreenCaptureAccess"):
+                        Quartz.CGRequestScreenCaptureAccess()
+                except Exception:
+                    pass
+        else:
+            had_preflight = bool(check_screen_permission_status(os_family).get("granted", True))
+
+        target_win, win_err = self._resolve_target_window(adapter, mode, window_id)
+        if win_err is not None:
+            return ScreenCaptureResult(success=False, mode=mode, error=win_err)
+
+        app_name = str((target_win or {}).get("app_name", ""))
+        window_title = str((target_win or {}).get("window_title", ""))
         displays = adapter.get_displays()
         scale_factor = float(displays[0].get("scale_factor", 1.0)) if displays else 1.0
-
-        target_win = fg
-        if mode == CaptureMode.SELECTED_WINDOW and window_id is not None:
-            for w in adapter.list_windows():
-                if w.get("window_id") == window_id:
-                    target_win = w
-                    app_name = str(w.get("app_name", ""))
-                    window_title = str(w.get("window_title", ""))
-                    break
+        if displays and 0 <= display_index < len(displays):
+            scale_factor = float(displays[display_index].get("scale_factor", 1.0))
 
         blocked = self.is_sensitive_target(app_name, window_title)
         if blocked:
@@ -175,16 +214,62 @@ class ScreenObserver:
             )
 
         out_path = self.scratch_dir / f"screen_{int(time.time() * 1000)}.png"
+
+        if os_family == "windows":
+            return await self._capture_windows(
+                out_path,
+                mode=mode,
+                target_win=target_win,
+                window_id=window_id,
+                display_index=display_index,
+                displays=displays,
+                region=region,
+                app_name=app_name,
+                window_title=window_title,
+                scale_factor=scale_factor,
+            )
+        if os_family == "linux":
+            return await self._capture_linux(
+                out_path,
+                mode=mode,
+                region=region,
+                app_name=app_name,
+                window_title=window_title,
+                scale_factor=scale_factor,
+            )
+        return await self._capture_macos(
+            out_path,
+            mode=mode,
+            target_win=target_win,
+            displays=displays,
+            display_index=display_index,
+            region=region,
+            app_name=app_name,
+            window_title=window_title,
+            scale_factor=scale_factor,
+            had_preflight=had_preflight,
+        )
+
+    async def _capture_macos(
+        self,
+        out_path: Path,
+        *,
+        mode: CaptureMode,
+        target_win: Optional[Dict[str, Any]],
+        displays: List[Dict[str, Any]],
+        display_index: int,
+        region: Optional[Tuple[int, int, int, int]],
+        app_name: str,
+        window_title: str,
+        scale_factor: float,
+        had_preflight: bool,
+    ) -> ScreenCaptureResult:
         cmd = ["screencapture", "-x"]
         bounds: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
         used_win_id: Optional[int] = None
         used_disp_id: Optional[int] = None
 
-        is_self_window = app_name.strip().lower() in (
-            "j.a.r.v.i.s.",
-            "jarvis",
-            "jarvis-desktop",
-        )
+        is_self_window = app_name.strip().lower() in ("j.a.r.v.i.s.", "jarvis", "jarvis-desktop")
         if mode == CaptureMode.REGION and region is not None:
             rx, ry, rw, rh = region
             cmd.extend(["-R", f"{rx},{ry},{rw},{rh}"])
@@ -204,6 +289,14 @@ class ScreenObserver:
                 float(target_win.get("height", 0.0)),
             )
         else:
+            if mode == CaptureMode.SELECTED_WINDOW:
+                return ScreenCaptureResult(
+                    success=False,
+                    mode=mode,
+                    app_name=app_name,
+                    window_title=window_title,
+                    error="Unable to resolve selected window handle; not falling back to full desktop.",
+                )
             if displays and 0 <= display_index < len(displays):
                 d = displays[display_index]
                 used_disp_id = int(d["display_id"])
@@ -212,32 +305,32 @@ class ScreenObserver:
                 cmd.extend(["-D", str(display_index + 1)])
 
         cmd.append(str(out_path))
-        proc = await asyncio.to_thread(
-            subprocess.run,
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
+        proc = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=20)
         if (proc.returncode != 0 or not out_path.is_file()) and used_win_id is not None:
-            # Fallback to full display if window-specific capture failed
+            # Preserve scope on explicit SELECTED_WINDOW; allow display fallback only for ACTIVE_WINDOW
+            if mode == CaptureMode.SELECTED_WINDOW:
+                return ScreenCaptureResult(
+                    success=False,
+                    mode=mode,
+                    app_name=app_name,
+                    window_title=window_title,
+                    error=f"Window capture failed for '{app_name or used_win_id}'; preserving scope without full desktop fallback.",
+                )
             proc = await asyncio.to_thread(
-                subprocess.run,
-                ["screencapture", "-x", str(out_path)],
-                capture_output=True,
-                text=True,
-                timeout=20,
+                subprocess.run, ["screencapture", "-x", str(out_path)], capture_output=True, text=True, timeout=20
             )
+
         if proc.returncode != 0 or not out_path.is_file():
             raw_err = (proc.stderr or proc.stdout or "").strip()
-            if not had_preflight:
-                err_msg = (
+            err_msg = (
+                (
                     "Screen Recording permission is not active for this J.A.R.V.I.S. build. "
                     "In macOS System Settings > Privacy & Security > Screen & System Audio Recording, "
                     "toggle J.A.R.V.I.S. OFF and back ON (or re-add it), then retry."
                 )
-            else:
-                err_msg = raw_err or "Screen capture failed or permission denied."
+                if not had_preflight
+                else (raw_err or "Screen capture failed or permission denied.")
+            )
             return ScreenCaptureResult(
                 success=False,
                 mode=mode,
@@ -257,6 +350,134 @@ class ScreenObserver:
             bounds=bounds,
             display_id=used_disp_id,
             window_id=used_win_id,
+            app_name=app_name,
+            window_title=window_title,
+        )
+        self._last_capture = res
+        return res
+
+    async def _capture_windows(
+        self,
+        out_path: Path,
+        *,
+        mode: CaptureMode,
+        target_win: Optional[Dict[str, Any]],
+        window_id: Optional[int],
+        display_index: int,
+        displays: List[Dict[str, Any]],
+        region: Optional[Tuple[int, int, int, int]],
+        app_name: str,
+        window_title: str,
+        scale_factor: float,
+    ) -> ScreenCaptureResult:
+        from jarvis.platform.windows_system import get_windows_system_controller
+
+        win_mode: Any = "primary"
+        used_win_id = window_id or (int(target_win["window_id"]) if target_win and target_win.get("window_id") else None)
+        used_disp_id = (
+            int(displays[display_index]["display_id"])
+            if displays and 0 <= display_index < len(displays)
+            else None
+        )
+
+        if mode == CaptureMode.REGION:
+            win_mode = "region"
+        elif mode == CaptureMode.SELECTED_WINDOW:
+            win_mode = "selected_window"
+        elif mode == CaptureMode.ACTIVE_WINDOW:
+            win_mode = "active_window"
+        elif mode == CaptureMode.FULL_DISPLAY:
+            win_mode = "display" if displays else "full_desktop"
+
+        ctrl = get_windows_system_controller()
+        ok, msg, data = await asyncio.to_thread(
+            ctrl.backend.capture_screenshot,
+            out_path,
+            mode=win_mode,
+            display_index=display_index,
+            window_id=used_win_id,
+            region=region,
+        )
+        if not ok or not out_path.is_file():
+            return ScreenCaptureResult(
+                success=False,
+                mode=mode,
+                app_name=app_name,
+                window_title=window_title,
+                error=msg or "Windows screen capture failed.",
+            )
+
+        w, h = self._downscale_and_save(out_path)
+        bounds_raw = data.get("bounds") or (0.0, 0.0, float(w), float(h))
+        res = ScreenCaptureResult(
+            success=True,
+            mode=mode,
+            image_path=str(out_path),
+            width=w,
+            height=h,
+            scale_factor=scale_factor,
+            bounds=(float(bounds_raw[0]), float(bounds_raw[1]), float(bounds_raw[2]), float(bounds_raw[3])),
+            display_id=used_disp_id,
+            window_id=data.get("window_id") or used_win_id,
+            app_name=app_name,
+            window_title=window_title,
+        )
+        self._last_capture = res
+        return res
+
+    async def _capture_linux(
+        self,
+        out_path: Path,
+        *,
+        mode: CaptureMode,
+        region: Optional[Tuple[int, int, int, int]],
+        app_name: str,
+        window_title: str,
+        scale_factor: float,
+    ) -> ScreenCaptureResult:
+        if mode == CaptureMode.SELECTED_WINDOW:
+            return ScreenCaptureResult(
+                success=False,
+                mode=mode,
+                error="Window-targeted capture on Linux requires display-server window selection; use full display or region.",
+            )
+        grim = shutil.which("grim")
+        scrot = shutil.which("scrot")
+        if grim:
+            cmd = [grim]
+            if mode == CaptureMode.REGION and region is not None:
+                rx, ry, rw, rh = region
+                cmd.extend(["-g", f"{rx},{ry} {rw}x{rh}"])
+            cmd.append(str(out_path))
+            proc = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=15)
+            if proc.returncode != 0 or not out_path.is_file():
+                return ScreenCaptureResult(success=False, mode=mode, error=proc.stderr.strip() or "Linux `grim` capture failed.")
+        elif scrot:
+            cmd = [scrot]
+            if mode == CaptureMode.ACTIVE_WINDOW:
+                cmd.append("-u")
+            cmd.append(str(out_path))
+            proc = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=15)
+            if proc.returncode != 0 or not out_path.is_file():
+                return ScreenCaptureResult(success=False, mode=mode, error=proc.stderr.strip() or "Linux `scrot` capture failed.")
+        else:
+            return ScreenCaptureResult(
+                success=False,
+                mode=mode,
+                app_name=app_name,
+                window_title=window_title,
+                error="Linux screen capture requires `grim` (Wayland) or `scrot` (X11) installed.",
+            )
+
+        w, h = self._downscale_and_save(out_path)
+        res = ScreenCaptureResult(
+            success=True,
+            mode=mode,
+            image_path=str(out_path),
+            width=w,
+            height=h,
+            scale_factor=scale_factor,
+            bounds=(0.0, 0.0, float(w), float(h)),
             app_name=app_name,
             window_title=window_title,
         )

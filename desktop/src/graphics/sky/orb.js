@@ -840,7 +840,12 @@ export function createOrb(host,options={}){
     motion.update({...o,reduced})
     invalidated=true
     if(!active||paused||document.hidden){cancelAnimationFrame(timer);timer=0;last=0}
-    else wake()
+    else if(active && !wasActive){
+      cancelAnimationFrame(timer);timer=0
+      if(dirty)measure()
+      if(ready){render(performance.now());return}
+      wake()
+    }else wake()
   }
   function point(e){
     if(reduced||!ready||!active||paused)return
@@ -852,7 +857,13 @@ export function createOrb(host,options={}){
   function leave(){motion.point(0,0)}
   function lost(e){e.preventDefault();scene=null;fg.style.display='none';change({})}
   function restored(){if(!stopped){build();change({})}}
-  function vis(){change({})}
+  function vis(){
+    if(!document.hidden && active){
+      const rect=host.getBoundingClientRect()
+      if(rect.width>2&&rect.height>2)paused=false
+    }
+    change({})
+  }
   function preference(){if(followOS) {reduced=mq.matches;change({})}}
   const io=typeof IntersectionObserver==='function'?new IntersectionObserver(entries=>{
     paused=!entries[0].isIntersecting;vis()

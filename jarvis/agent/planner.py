@@ -72,10 +72,13 @@ _DIRECT_ACTION_RE = re.compile(
     r"^(?:(?:hey|ok(?:ay)?|please|kindly|zara)?\s*(?:jarvis|friday)?[\s,:-]*)?"
     r"(?:(?:open|launch|close|quit|switch\s+to)\s+[a-z0-9 ._-]{1,36}|"
     r"(?:set|create|start)\s+(?:a\s+)?(?:timer|alarm)\b.{0,45}|"
-    r"(?:increase|decrease|raise|lower|set|mute|unmute)\s+(?:the\s+)?(?:volume|brightness|bluetooth|wifi|wi-fi|dark\s+mode)\b.{0,45}|"
-    r"(?:turn\s+(?:on|off))\s+(?:bluetooth|wifi|wi-fi|dark\s+mode|airdrop)\b.{0,30}|"
-    r"(?:spotify|chrome|safari|vs\s*code|vscode|terminal|finder|bluetooth|wifi|wi-fi|volume|brightness)\s+"
-    r"(?:kholo|band\s+karo|on\s+karo|off\s+karo|chalu\s+karo|kam\s+karo|badhao|50%?\s+karo)|"
+    r"(?:increase|decrease|reduce|raise|lower|set|mute|unmute)\s+(?:the\s+|my\s+)?(?:volume|brightness|bluetooth|wifi|wi-fi|dark\s+mode|laptop|speakers)\b.{0,45}|"
+    r"(?:turn\s+(?:on|off))\s+(?:the\s+|my\s+)?(?:bluetooth|wifi|wi-fi|dark\s+mode|airdrop)\b.{0,30}|"
+    r"(?:lock|sleep|restart|shut\s*down|sign\s+out)\s+(?:the\s+|my\s+)?(?:screen|workstation|display|laptop|computer|pc|system)?\b.{0,20}|"
+    r"(?:take|capture)\s+(?:a\s+)?(?:screenshot|this\s+window)\b.{0,40}|"
+    r"(?:what(?:'s| is)|how\s+much|how\s+long|check|is\s+(?:my|the)|which)\s+(?:battery|ram|memory|storage|cpu|uptime|volume|brightness|wifi|wi-fi|bluetooth)\b.{0,50}|"
+    r"(?:spotify|chrome|safari|vs\s*code|vscode|terminal|finder|calculator|notepad|explorer|bluetooth|wifi|wi-fi|volume|brightness|battery|screenshot|laptop)\s+"
+    r"(?:(?:thod[ai]\s+)?(?:kholo|chalao|band\s+karo|band\s+kar\s+do|on\s+karo|off\s+karo|chalu\s+karo|kam\s+karo|kam\s+kar\s+do|badhao|le\s+lo|lock\s+kar\s+do|kitni\s+hai|kitni\s+bachi\s+hai|\d+\s*(?:%|percent)?\s+kar(?:\s+do|o)))\??|"
     r"\d+\s*(?:min|minute|minutes|sec|seconds)\s+ka\s+timer\s+(?:lagao|set\s+karo)|"
     r"(?:स्पॉटिफाई|क्रोम|वीएस\s*कोड)\s+खोलो|वॉल्यूम\s+कम\s+करो|टाइमर\s+लगाओ)$",
     re.IGNORECASE,
@@ -205,6 +208,42 @@ def detect_missing_clarification(
     return None
 
 
+def extract_multi_app_open_targets(text: str) -> Optional[List[str]]:
+    """Extract clean target names for pure multi-app open commands like 'Open Chrome and Spotify.'."""
+    cleaned = " ".join((text or "").strip().split()).rstrip(".!?")
+    if not cleaned or len(cleaned) > 140:
+        return None
+    low = cleaned.lower()
+    low_masked = re.sub(r"\bfile\s+explorer\b", "explorer", low)
+    if any(
+        bad in low_masked
+        for bad in (
+            "project", "folder", "directory", "file", "documentation", "docs",
+            "website", "webpage", "url", "http", "research", "compare", "summarize",
+            "summary", "save", "report", "show me", "read ", ".pdf", ".md", ".txt",
+        )
+    ):
+        return None
+    m = re.match(
+        r"^(?:(?:please|kindly|hey|jarvis|friday)\s+)*(?:open|launch|start)\s+(.+)$",
+        cleaned,
+        re.IGNORECASE,
+    )
+    if not m:
+        return None
+    tail = m.group(1).strip()
+    if not ("," in tail or " and " in tail.lower() or " aur " in tail.lower()):
+        return None
+    parts = [
+        re.sub(r"^(?:the|my|also|then)\s+", "", p.strip(), flags=re.IGNORECASE).strip()
+        for p in re.split(r"\s*,\s*|\s+(?:and|aur)\s+", tail, flags=re.IGNORECASE)
+    ]
+    parts = [p for p in parts if p and len(p.split()) <= 4]
+    if len(parts) < 2 or len(parts) > 6:
+        return None
+    return parts
+
+
 def classify_task_request(
     message: str,
     *,
@@ -258,7 +297,11 @@ def classify_task_request(
         )
 
     # B. Direct Single-Action Commands -> direct tool execution, no planner
-    if _DIRECT_ACTION_RE.match(norm) and not any(m in low for m in _MULTI_STEP_MARKERS):
+    if (
+        _DIRECT_ACTION_RE.match(norm)
+        and not any(m in low for m in _MULTI_STEP_MARKERS)
+        and extract_multi_app_open_targets(stripped) is None
+    ):
         return TaskClassification(
             category="direct_action",
             needs_planning=False,
@@ -313,6 +356,9 @@ def classify_task_request(
             for app_kw in (
                 "vscode", "vs code", "spotify", "chrome", "safari", "terminal",
                 "finder", "notes", "preview", "textedit", "calculator",
+                "edge", "explorer", "file explorer", "windows terminal", "notepad",
+                "word", "excel", "powerpoint", "discord", "whatsapp", "telegram",
+                "vlc", "android studio", "paint", "settings",
             )
             if app_kw in low
         ) >= 2
@@ -794,6 +840,39 @@ class AgentPlanner:
             )
 
         mem_ctx = await self._build_memory_context(objective)
+        multi_targets = extract_multi_app_open_targets(objective)
+        if multi_targets and self.tools.get("manage_application") is not None:
+            steps = [
+                PlanStep(
+                    step_id=f"open_app_{i + 1}",
+                    title=f"Open {app_name}",
+                    description=f"Open or activate {app_name}",
+                    tool_name="manage_application",
+                    arguments={"action": "open", "app_name": app_name},
+                    assigned_agent="system",
+                    depends_on=[],
+                    idempotent=True,
+                    read_only=False,
+                    requires_llm=False,
+                )
+                for i, app_name in enumerate(multi_targets)
+            ]
+            fast_plan = ExecutionPlan(
+                task_id=task_id,
+                original_request=objective,
+                objective=objective,
+                complexity="simple",
+                reasoning_summary="Deterministic multi-application launch plan.",
+                steps=steps,
+                completion_criteria=f"Open {', '.join(multi_targets)}",
+            )
+            return validate_plan(
+                fast_plan,
+                self.tools,
+                max_steps=self.max_steps,
+                original_request=objective,
+                agent_registry=self.agent_registry,
+            )
         catalog = self._tool_catalog_summary()
         agent_catalog = self._agent_catalog_summary()
         home_dir = str(Path.home())

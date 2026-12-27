@@ -21,18 +21,21 @@ onnxruntime>=1.19.0
 sherpa-onnx>=1.10.0
 sentencepiece>=0.2.0
 
-# Phase 4: Native macOS Control & Tool Execution (100% local)
+# Phase 4: Native macOS / Windows Control & Tool Execution (100% local)
 psutil>=6.0.0,<7.0.0
 send2trash>=1.8.3,<2.0.0
-pyobjc-framework-Quartz>=10.0
+pyobjc-framework-Quartz>=10.0; sys_platform == "darwin"
+pycaw>=20240210; sys_platform == "win32"
+comtypes>=1.4.0; sys_platform == "win32"
+WMI>=1.5.1; sys_platform == "win32"
 playwright>=1.48.0,<2.0.0
 trafilatura>=2.0.0
 beautifulsoup4>=4.12.0
 
 # Phase 7: Local Computer Vision, Screen Awareness, Camera & Gestures
-pyobjc-framework-Vision>=10.0
-pyobjc-framework-AVFoundation>=10.0
-pyobjc-framework-ScreenCaptureKit>=10.0
+pyobjc-framework-Vision>=10.0; sys_platform == "darwin"
+pyobjc-framework-AVFoundation>=10.0; sys_platform == "darwin"
+pyobjc-framework-ScreenCaptureKit>=10.0; sys_platform == "darwin"
 pillow>=11.0.0
 opencv-python-headless>=4.10.0
 

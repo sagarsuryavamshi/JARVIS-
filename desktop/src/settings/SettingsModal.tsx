@@ -34,6 +34,7 @@ import { useAssistantStore } from "../stores/assistantStore";
 import { isLightThemeId } from "../theme/themeEngine";
 import type { FullAppSettings, SettingsCategoryId } from "../types/assistant";
 import { AppearanceSection, OrbCustomizationSection } from "./AppearanceAndOrbSections";
+import { formatPlatformShortcut } from "../utils/platform";
 import {
   SectionHeader,
   SettingCard,
@@ -65,13 +66,7 @@ const RESERVED_SYSTEM_COMBOS = new Set([
 ]);
 
 function formatComboDisplay(combo: string): string {
-  return combo
-    .replace(/Meta\+/g, "⌘")
-    .replace(/Alt\+/g, "⌥")
-    .replace(/Shift\+/g, "⇧")
-    .replace(/Control\+/g, "⌃")
-    .replace(/Key([A-Z])/g, "$1")
-    .replace("Comma", ",");
+  return formatPlatformShortcut(combo);
 }
 
 const NAV_ITEMS: Array<{
@@ -83,16 +78,17 @@ const NAV_ITEMS: Array<{
   { id: "general", label: "General", icon: SettingsIcon, keywords: "startup login mode personality greeting" },
   { id: "appearance", label: "Appearance", icon: Palette, keywords: "theme midnight ivory grey winter charcoal snow system starlight particles" },
   { id: "orb", label: "Orb Customization", icon: Orbit, keywords: "colour color preset wheel hex rgb glow animation motion" },
-  { id: "ai", label: "AI & Intelligence", icon: Cpu, keywords: "ollama model temperature context language instructions style" },
+  { id: "ai", label: "AI Models & Performance", icon: Cpu, keywords: "ollama model temperature context language performance fast balanced maximum automatic" },
   { id: "voice", label: "Voice & Audio", icon: Volume2, keywords: "tts kokoro speed volume device preview speech" },
   { id: "mic", label: "Mic & Wake Words", icon: Mic, keywords: "microphone vad noise echo wake hey jarvis friday speaker shift interrupt" },
   { id: "floating", label: "Floating Assistant", icon: AppWindow, keywords: "float orb opacity snap bubbles capture fullscreen" },
   { id: "chat", label: "Chat & History", icon: MessageSquare, keywords: "font spacing width timestamps scroll markdown code enter" },
-  { id: "privacy", label: "Privacy & Security", icon: Shield, keywords: "memory autonomy permissions camera mic screen retention" },
+  { id: "privacy", label: "Privacy & Permissions", icon: Shield, keywords: "memory autonomy permissions camera mic screen folders notifications consent" },
   { id: "browser", label: "Browser & Privacy", icon: Globe, keywords: "chrome tabs comparison research search download playwright domain block privacy automation diagnostics" },
   { id: "vision", label: "Camera & Vision", icon: Camera, keywords: "camera resolution mirror ocr screenshot" },
   { id: "shortcuts", label: "Shortcuts", icon: Keyboard, keywords: "hotkey keybind shortcut keyboard" },
   { id: "performance", label: "Performance", icon: Gauge, keywords: "fps quality battery metal gpu particles" },
+  { id: "system", label: "System", icon: Cpu, keywords: "hardware processor cpu ram memory gpu metal cuda vram storage ollama" },
   { id: "developer", label: "Developer", icon: Code2, keywords: "debug logs diagnostics backend ollama" },
   { id: "about", label: "About", icon: Info, keywords: "version logo phase credits open source" },
 ];
@@ -122,6 +118,10 @@ export default function SettingsModal() {
   const [error, setError] = useState<string | null>(null);
   const [confirmResetAll, setConfirmResetAll] = useState(false);
   const [previewingVoice, setPreviewingVoice] = useState<"jarvis" | "friday" | null>(null);
+  const [micTesting, setMicTesting] = useState(false);
+  const [micTestLevel, setMicTestLevel] = useState<number>(0);
+  const [micTestStatus, setMicTestStatus] = useState<string | null>(null);
+  const micTestCancelledRef = useRef(false);
   const [showDevOptions, setShowDevOptions] = useState(false);
   const [capturingShortcutId, setCapturingShortcutId] = useState<string | null>(null);
   const [visionPerms, setVisionPerms] = useState<{
@@ -129,10 +129,33 @@ export default function SettingsModal() {
     screen_recording?: boolean;
     accessibility?: boolean;
   } | null>(null);
+  const [visionInfo, setVisionInfo] = useState<import("../types/assistant").VisionStatus | null>(null);
+  const [camerasList, setCamerasList] = useState<Array<{ index: number; name: string; category?: string }>>([]);
+  const [cameraPreviewUrl, setCameraPreviewUrl] = useState<string | null>(null);
+  const [cameraTesting, setCameraTesting] = useState(false);
+  const [cameraTestNotice, setCameraTestNotice] = useState<string | null>(null);
+  const [hwProfile, setHwProfile] = useState<import("../types/assistant").HardwareIntelligenceProfile | null>(null);
+  const [hwRefreshing, setHwRefreshing] = useState(false);
+  const [modelRecs, setModelRecs] = useState<import("../types/assistant").ModelRecommendationReport | null>(null);
+  const [modelRecStatus, setModelRecStatus] = useState<string | null>(null);
+  const [permRecords, setPermRecords] = useState<import("../types/assistant").ManagedPermissionRecord[] | null>(null);
+  const [authFolders, setAuthFolders] = useState<Array<{ path: string; access: "read_only" | "read_write"; label: string; exists: boolean }> | null>(null);
+  const [newFolderPath, setNewFolderPath] = useState("");
+  const [newFolderAccess, setNewFolderAccess] = useState<"read_only" | "read_write">("read_only");
   const importInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!settingsOpen) {
+      micTestCancelledRef.current = true;
+      setMicTesting(false);
+      setMicTestLevel(0);
+      setMicTestStatus(null);
+      if (cameraTesting) {
+        setCameraTesting(false);
+        setCameraPreviewUrl(null);
+        void backendClient.stopVisionCamera().catch(() => {});
+      }
+      setCameraTestNotice(null);
       setPreviewSettings(null);
       setPreviewOrbState(null);
       setCapturingShortcutId(null);
@@ -141,7 +164,14 @@ export default function SettingsModal() {
     void backendClient.loadFullSettings();
     void backendClient
       .getVisionStatus()
-      .then((st) => setVisionPerms(st.permissions || null))
+      .then((st) => {
+        setVisionPerms(st.permissions || null);
+        setVisionInfo(st);
+      })
+      .catch(() => {});
+    void backendClient
+      .listVisionCameras()
+      .then((res) => setCamerasList((res.cameras || []).map((c) => ({ index: c.index, name: c.name }))))
       .catch(() => {});
   }, [settingsOpen, setPreviewSettings, setPreviewOrbState]);
 
@@ -480,7 +510,7 @@ export default function SettingsModal() {
                         <input
                           type="text"
                           value={currentDraft.general.display_name ?? ""}
-                          placeholder="e.g. Sagar"
+                          placeholder="e.g. Alex"
                           maxLength={64}
                           onChange={(e) =>
                             void patchCategory("general", { display_name: e.target.value })
@@ -488,7 +518,7 @@ export default function SettingsModal() {
                           className="w-40 rounded-xl bg-black/40 border border-white/10 px-2.5 py-1.5 text-xs text-white placeholder-neutral-500 focus:outline-none focus:border-sky-400/50"
                         />
                       </SettingRow>
-                      <SettingRow label="Launch at Login" description="Automatically start J.A.R.V.I.S. when signing into macOS.">
+                      <SettingRow label="Launch at Login" description="Automatically start J.A.R.V.I.S. when signing in.">
                         <ToggleSwitch
                           checked={currentDraft.general.launch_at_login}
                           onChange={(v) => void patchCategory("general", { launch_at_login: v })}
@@ -634,37 +664,161 @@ export default function SettingsModal() {
 
                 {section === "ai" && (
                   <div className="space-y-4">
-                    <SectionHeader
-                      title="AI & Intelligence"
-                      description="Select locally installed Ollama models, sampling parameters, response style, and instructions."
-                      onResetCategory={() => void handleResetCategory("ai")}
-                    />
+                    {(() => {
+                      const recReport = modelRecs || settingsRuntime?.model_recommendations || null;
+                      const llmList = recReport?.components?.llm || [];
+                      const curEval = llmList.find((item) => item.runtime_name === currentDraft.ai.active_model) || recReport?.active_llm_status;
+                      const recEval = recReport?.recommended_llm_status;
+                      return (
+                        <>
+                          <div className="flex items-start justify-between gap-3">
+                            <SectionHeader
+                              title="AI Models & Performance"
+                              description="Hardware-aware local model selection, performance profile, runtime compatibility, and rollback safety."
+                              onResetCategory={() => void handleResetCategory("ai")}
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void backendClient
+                                  .getModelRecommendations(true, currentDraft.ai.performance_profile || "balanced")
+                                  .then((rep) => {
+                                    setModelRecs(rep);
+                                    setModelRecStatus("Compatibility refreshed from current hardware.");
+                                  })
+                                  .catch((e) => setModelRecStatus(String(e)));
+                              }}
+                              className="rounded-xl border border-white/10 bg-white/5 hover:bg-white/10 px-3 py-1.5 text-xs text-white/85 whitespace-nowrap cursor-pointer"
+                            >
+                              Refresh Compatibility
+                            </button>
+                          </div>
+                          <SettingCard>
+                            <SettingRow label="Ollama Connection">
+                              <span className={`px-2.5 py-1 rounded-lg text-[11px] border ${
+                                settingsRuntime?.ollama.reachable ?? ollama.reachable
+                                  ? "bg-emerald-500/15 border-emerald-400/35 text-emerald-300"
+                                  : "bg-rose-500/15 border-rose-400/35 text-rose-300"
+                              }`}>
+                                {(settingsRuntime?.ollama.reachable ?? ollama.reachable) ? "Connected (Localhost)" : "Offline"}
+                              </span>
+                            </SettingRow>
+                            <SettingRow
+                              label="Automatic Model Selection"
+                              description="Keep manual control by default or automatically align installed local models with your hardware."
+                            >
+                              <ToggleSwitch
+                                checked={(currentDraft.ai.selection_mode || "manual") === "automatic"}
+                                onChange={(v) =>
+                                  void patchCategory("ai", { selection_mode: v ? "automatic" : "manual" })
+                                }
+                              />
+                            </SettingRow>
+                            <SettingRow label="Performance Mode" description="Fast minimizes latency, Balanced suits daily use, Maximum favors depth where memory permits.">
+                              <select
+                                value={currentDraft.ai.performance_profile || "balanced"}
+                                onChange={(e) => {
+                                  const nextProf = e.target.value as "fast" | "balanced" | "maximum_intelligence";
+                                  void patchCategory("ai", { performance_profile: nextProf });
+                                  void backendClient
+                                    .getModelRecommendations(false, nextProf)
+                                    .then((rep) => setModelRecs(rep))
+                                    .catch(() => {});
+                                }}
+                                className="rounded-xl bg-black/40 border border-white/10 px-2.5 py-1.5 text-xs text-white"
+                              >
+                                <option value="fast">Fast</option>
+                                <option value="balanced">Balanced (Default)</option>
+                                <option value="maximum_intelligence">Maximum Intelligence</option>
+                              </select>
+                            </SettingRow>
+                            <SettingRow
+                              label="Language Model"
+                              description={
+                                curEval
+                                  ? `${curEval.status_label} · ${curEval.acceleration_used} · ~${curEval.estimated_runtime_memory_gb} GB est.`
+                                  : "Installed local Ollama models (no automatic downloads)."
+                              }
+                            >
+                              <select
+                                value={currentDraft.ai.active_model}
+                                onChange={(e) => void patchCategory("ai", { active_model: e.target.value })}
+                                className="rounded-xl bg-black/40 border border-white/10 px-2.5 py-1.5 text-xs text-white max-w-[200px]"
+                              >
+                                {(settingsRuntime?.ollama.available_models?.length
+                                  ? Array.from(new Set([...settingsRuntime.ollama.available_models, currentDraft.ai.active_model]))
+                                  : [currentDraft.ai.active_model]
+                                ).map((m) => {
+                                  const ev = llmList.find((item) => item.runtime_name === m);
+                                  return (
+                                    <option key={m} value={m}>
+                                      {m}{ev ? ` (${ev.status_label})` : ""}
+                                    </option>
+                                  );
+                                })}
+                              </select>
+                            </SettingRow>
+                            {recEval && (
+                              <SettingRow
+                                label={`Hardware Recommendation (${recEval.model_id})`}
+                                description={recEval.explanation}
+                              >
+                                <span className="rounded-full bg-white/10 px-2.5 py-1 text-[11px] text-white/85 whitespace-nowrap">
+                                  {recEval.status_label}
+                                </span>
+                              </SettingRow>
+                            )}
+                            {recReport && (
+                              <SettingRow
+                                label="Active Components Summary"
+                                description={`ASR: ${recReport.current_configuration?.asr || "vaani-1-asr"} · TTS: ${recReport.current_configuration?.tts || "auto"} · Vision: ${recReport.current_configuration?.vision || "qwen3-vl:4b"} · Embed: ${recReport.current_configuration?.embeddings || "nomic-embed-text"}`}
+                              >
+                                <span className="text-[11px] text-white/70 whitespace-nowrap">
+                                  {recReport.memory_budget ? `~${recReport.memory_budget.estimated_peak_total_gb} GB peak` : ""}
+                                </span>
+                              </SettingRow>
+                            )}
+                            <SettingRow
+                              label="Safe Configuration Actions"
+                              description={modelRecStatus || (recReport?.embedding_compatibility?.message || "Validate before applying; previous working setup stays recoverable.")}
+                            >
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void backendClient
+                                      .applyModelConfiguration({
+                                        active_model: currentDraft.ai.active_model,
+                                        performance_profile: currentDraft.ai.performance_profile || "balanced",
+                                        selection_mode: currentDraft.ai.selection_mode || "manual",
+                                        num_ctx: currentDraft.ai.num_ctx,
+                                      })
+                                      .then((res) => setModelRecStatus(res.message))
+                                      .catch((e) => setModelRecStatus(String(e)));
+                                  }}
+                                  className="rounded-xl border border-sky-400/35 bg-sky-500/15 hover:bg-sky-500/25 px-2.5 py-1.5 text-[11px] text-sky-100 whitespace-nowrap cursor-pointer"
+                                >
+                                  Apply Config
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void backendClient
+                                      .rollbackModelConfiguration()
+                                      .then((res) => setModelRecStatus(res.message))
+                                      .catch((e) => setModelRecStatus(String(e)));
+                                  }}
+                                  className="rounded-xl border border-white/10 bg-white/5 hover:bg-white/10 px-2.5 py-1.5 text-[11px] text-white/80 whitespace-nowrap cursor-pointer"
+                                >
+                                  Restore Previous
+                                </button>
+                              </div>
+                            </SettingRow>
+                          </SettingCard>
+                        </>
+                      );
+                    })()}
                     <SettingCard>
-                      <SettingRow label="Ollama Connection">
-                        <span className={`px-2.5 py-1 rounded-lg text-[11px] border ${
-                          settingsRuntime?.ollama.reachable ?? ollama.reachable
-                            ? "bg-emerald-500/15 border-emerald-400/35 text-emerald-300"
-                            : "bg-rose-500/15 border-rose-400/35 text-rose-300"
-                        }`}>
-                          {(settingsRuntime?.ollama.reachable ?? ollama.reachable) ? "Connected (Localhost)" : "Offline"}
-                        </span>
-                      </SettingRow>
-                      <SettingRow label="Active Model" description="Installed local Ollama models (no automatic downloads).">
-                        <select
-                          value={currentDraft.ai.active_model}
-                          onChange={(e) => void patchCategory("ai", { active_model: e.target.value })}
-                          className="rounded-xl bg-black/40 border border-white/10 px-2.5 py-1.5 text-xs text-white max-w-[200px]"
-                        >
-                          {(settingsRuntime?.ollama.available_models?.length
-                            ? settingsRuntime.ollama.available_models
-                            : [currentDraft.ai.active_model]
-                          ).map((m) => (
-                            <option key={m} value={m}>
-                              {m}
-                            </option>
-                          ))}
-                        </select>
-                      </SettingRow>
                       <SettingRow
                         label="Context Window (num_ctx)"
                         description={
@@ -1029,21 +1183,110 @@ export default function SettingsModal() {
                       onResetCategory={() => void handleResetCategory("mic")}
                     />
                     <SettingCard>
-                      <SettingRow label="Microphone Input Device" restartRequired>
-                        <select
-                          value={currentDraft.mic.input_device || ""}
-                          onChange={(e) =>
-                            void patchCategory("mic", { input_device: e.target.value || null })
-                          }
-                          className="rounded-xl bg-black/40 border border-white/10 px-2.5 py-1.5 text-xs text-white max-w-[220px]"
+                      <SettingRow
+                        label="Microphone Access"
+                        description={
+                          settingsRuntime?.detailed_permissions?.microphone?.granted === false
+                            ? settingsRuntime?.detailed_permissions?.microphone?.reason ||
+                              "Grant microphone permission in system privacy settings."
+                            : `Ready${settingsRuntime?.detailed_permissions?.microphone?.backend ? ` (${String(settingsRuntime.detailed_permissions.microphone.backend).toUpperCase()})` : ""}`
+                        }
+                      >
+                        <span
+                          className={`rounded-full px-2.5 py-1 text-[11px] font-medium ${
+                            settingsRuntime?.detailed_permissions?.microphone?.granted === false
+                              ? "bg-amber-500/20 text-amber-200 border border-amber-400/30"
+                              : "bg-emerald-500/15 text-emerald-200 border border-emerald-400/25"
+                          }`}
                         >
-                          <option value="">System Default Microphone</option>
-                          {(settingsRuntime?.input_devices || []).map((d) => (
-                            <option key={d.index} value={d.name}>
-                              {d.name}
-                            </option>
-                          ))}
-                        </select>
+                          {settingsRuntime?.detailed_permissions?.microphone?.granted === false
+                            ? "Permission Needed"
+                            : "Granted"}
+                        </span>
+                      </SettingRow>
+                      <SettingRow label="Microphone Input Device" restartRequired>
+                        <div className="flex items-center gap-2">
+                          <select
+                            value={currentDraft.mic.input_device || ""}
+                            onChange={(e) =>
+                              void patchCategory("mic", { input_device: e.target.value || null })
+                            }
+                            className="rounded-xl bg-black/40 border border-white/10 px-2.5 py-1.5 text-xs text-white max-w-[200px]"
+                          >
+                            <option value="">System Default Microphone</option>
+                            {(settingsRuntime?.input_devices || []).map((d) => (
+                              <option key={d.index} value={d.name}>
+                                {d.name}{d.host_api ? ` (${d.host_api})` : ""}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (micTesting) {
+                                micTestCancelledRef.current = true;
+                                setMicTesting(false);
+                                setMicTestLevel(0);
+                                setMicTestStatus("Stopped");
+                                return;
+                              }
+                              micTestCancelledRef.current = false;
+                              setMicTesting(true);
+                              setMicTestStatus("Listening briefly...");
+                              void backendClient
+                                .testMicrophone({
+                                  input_device: currentDraft.mic.input_device || null,
+                                  duration_seconds: 0.65,
+                                })
+                                .then((res) => {
+                                  if (micTestCancelledRef.current) return;
+                                  setMicTestLevel(Math.max(0, Math.min(1, Number(res.level || 0))));
+                                  setMicTestStatus(
+                                    res.ok
+                                      ? res.speech_detected
+                                        ? `Signal detected (${res.device_name})`
+                                        : `Ready — quiet (${res.device_name})`
+                                      : res.error || "Microphone unavailable"
+                                  );
+                                })
+                                .catch((err) => {
+                                  if (!micTestCancelledRef.current) {
+                                    setMicTestStatus(String(err));
+                                  }
+                                })
+                                .finally(() => {
+                                  if (!micTestCancelledRef.current) {
+                                    setMicTesting(false);
+                                  }
+                                });
+                            }}
+                            className="rounded-xl border border-white/10 bg-white/5 hover:bg-white/10 px-2.5 py-1.5 text-[11px] text-white/85 whitespace-nowrap"
+                          >
+                            {micTesting ? "Testing..." : "Test Mic"}
+                          </button>
+                        </div>
+                      </SettingRow>
+                      {(micTesting || micTestStatus) && (
+                        <div className="px-4 py-2 border-t border-white/5 flex items-center justify-between gap-3">
+                          <div className="flex-1 h-1.5 rounded-full bg-white/10 overflow-hidden">
+                            <div
+                              className="h-full bg-sky-400 transition-all duration-150"
+                              style={{ width: `${Math.round(micTestLevel * 100)}%` }}
+                            />
+                          </div>
+                          <span className="text-[11px] text-white/60 truncate max-w-[260px]">
+                            {micTestStatus}
+                          </span>
+                        </div>
+                      )}
+                      <SettingRow
+                        label="Auto-Fallback Audio Device"
+                        description="Allow switching to system default if your selected microphone or headset disconnects."
+                      >
+                        <ToggleSwitch
+                          checked={Boolean(currentDraft.mic.auto_fallback_device)}
+                          onChange={(v) => void patchCategory("mic", { auto_fallback_device: v })}
+                        />
                       </SettingRow>
                       <SettingRow label="Voice Activity Sensitivity (VAD)" description="Lower values detect softer speech; higher values reject ambient chatter.">
                         <SliderControl
@@ -1283,11 +1526,28 @@ export default function SettingsModal() {
 
                 {section === "privacy" && (
                   <div className="space-y-4">
-                    <SectionHeader
-                      title="Memory, Privacy & Security"
-                      description="Control permanent memory storage, autonomous risk mode, and inspect macOS permissions."
-                      onResetCategory={() => void handleResetCategory("privacy")}
-                    />
+                    <div className="flex items-start justify-between gap-3">
+                      <SectionHeader
+                        title="Privacy & Permissions"
+                        description="Manage JARVIS feature permissions, scoped folder access, memory privacy, and OS consent."
+                        onResetCategory={() => void handleResetCategory("privacy")}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void backendClient
+                            .getPermissionsStatus(true)
+                            .then((res) => {
+                              setPermRecords(res.permissions);
+                              setAuthFolders(res.authorized_folders);
+                            })
+                            .catch(() => {});
+                        }}
+                        className="rounded-xl border border-white/10 bg-white/5 hover:bg-white/10 px-3 py-1.5 text-xs text-white/85 whitespace-nowrap cursor-pointer"
+                      >
+                        Refresh Status
+                      </button>
+                    </div>
                     <SettingCard>
                       <SettingRow label="Enable Permanent Memory" description="Share remembered facts across J.A.R.V.I.S. and FRIDAY locally.">
                         <ToggleSwitch
@@ -1301,7 +1561,7 @@ export default function SettingsModal() {
                           onChange={(v) => void patchCategory("privacy", { memory_auto_extract: v })}
                         />
                       </SettingRow>
-                      <SettingRow label="Autonomous Agent Mode" description="Security boundaries & confirmation prompts always remain active.">
+                      <SettingRow label="Autonomous Agent Mode" description="Critical action confirmations always remain enforced.">
                         <select
                           value={currentDraft.privacy.autonomy_mode}
                           onChange={(e) => void patchCategory("privacy", { autonomy_mode: e.target.value })}
@@ -1312,64 +1572,64 @@ export default function SettingsModal() {
                           <option value="autonomous">Autonomous (Full execution within limits)</option>
                         </select>
                       </SettingRow>
+                      <SettingRow
+                        label="Critical Action Approvals"
+                        description="Deletion, file overwrite, system shutdown/restart, and sensitive operations always require explicit confirmation."
+                      >
+                        <span className="rounded-full bg-emerald-500/15 border border-emerald-400/25 px-2.5 py-1 text-[11px] text-emerald-200">
+                          Always Active
+                        </span>
+                      </SettingRow>
                     </SettingCard>
 
                     <SettingCard>
-                      {Object.entries(
-                        settingsRuntime?.detailed_permissions || {
-                          microphone: {
-                            label: "Microphone",
-                            status: "unknown",
-                            granted: false,
-                            reason: "Required for wake-word detection and voice commands.",
-                          },
-                          camera: {
-                            label: "Camera",
-                            status: visionPerms?.camera ? "granted" : "not_requested",
-                            granted: Boolean(visionPerms?.camera),
-                            reason: "Required only when you capture a camera frame.",
-                          },
-                          screen_recording: {
-                            label: "Screen Recording",
-                            status: visionPerms?.screen_recording ? "granted" : "not_requested",
-                            granted: Boolean(visionPerms?.screen_recording),
-                            reason: "Required when asking JARVIS to inspect your screen.",
-                          },
-                          accessibility: {
-                            label: "Accessibility",
-                            status: visionPerms?.accessibility ? "granted" : "not_requested",
-                            granted: Boolean(visionPerms?.accessibility),
-                            reason: "Used for authorized Shift-key interrupt and macOS control.",
-                          },
-                        }
-                      ).map(([permKey, info]) => {
-                        const badgeLabel =
-                          info.status === "granted"
-                            ? "Granted"
-                            : info.status === "denied"
-                            ? "Denied"
-                            : info.status === "restricted"
-                            ? "Restricted"
-                            : info.status === "not_requested"
-                            ? "Not Requested"
-                            : "System Controlled";
-                        const badgeColor =
-                          info.status === "granted"
-                            ? "text-emerald-300"
-                            : info.status === "denied" || info.status === "restricted"
-                            ? "text-rose-300"
-                            : "text-amber-300";
+                      {(permRecords || settingsRuntime?.permission_records || []).map((rec) => {
+                        const statusMap: Record<string, { label: string; cls: string }> = {
+                          granted: { label: "Granted", cls: "text-emerald-300" },
+                          disabled_by_user: { label: "Disabled", cls: "text-neutral-400" },
+                          denied: { label: "Denied", cls: "text-rose-300" },
+                          restricted_by_os: { label: "Restricted", cls: "text-rose-300" },
+                          requires_system_settings: { label: "Permission required", cls: "text-amber-300" },
+                          not_requested: { label: "Permission required", cls: "text-amber-300" },
+                          temporarily_unavailable: { label: "Unavailable", cls: "text-amber-300" },
+                          unsupported: { label: "Unsupported", cls: "text-neutral-400" },
+                          unknown: { label: "System Controlled", cls: "text-amber-300" },
+                        };
+                        const stInfo = statusMap[rec.effective_status] || { label: rec.effective_status, cls: "text-neutral-300" };
                         return (
-                          <SettingRow key={permKey} label={info.label} description={info.reason}>
+                          <SettingRow key={rec.permission_id} label={rec.label} description={rec.description}>
                             <div className="flex items-center gap-2">
-                              <span className={`text-xs font-medium ${badgeColor}`}>{badgeLabel}</span>
-                              {isTauriEnv() && permKey !== "files" && (
+                              <span className={`text-xs font-medium ${stInfo.cls}`}>{stInfo.label}</span>
+                              {rec.preference_key && rec.os_status !== "denied" && rec.os_status !== "unsupported" && (
+                                <ToggleSwitch
+                                  checked={Boolean(rec.user_preference)}
+                                  onChange={(v) => {
+                                    void backendClient
+                                      .setFeaturePermission(rec.preference_key!, v)
+                                      .then((res) => {
+                                        if (res.permissions) setPermRecords(res.permissions);
+                                      })
+                                      .catch(() => {});
+                                  }}
+                                />
+                              )}
+                              {rec.settings_url && (
                                 <button
                                   type="button"
-                                  onClick={() =>
-                                    void invoke("open_macos_privacy_pane", { pane: permKey }).catch(() => {})
-                                  }
-                                  className="px-2.5 py-1 rounded-lg text-[11px] bg-white/10 hover:bg-white/16 border border-white/15 text-neutral-200 cursor-pointer"
+                                  onClick={() => {
+                                    if (isTauriEnv()) {
+                                      const cmd =
+                                        settingsRuntime?.platform?.system === "Darwin"
+                                          ? "open_macos_privacy_pane"
+                                          : "open_system_privacy_pane";
+                                      void invoke(cmd, { pane: rec.permission_id }).catch(() => {
+                                        void backendClient.openPermissionSystemSettings(rec.permission_id);
+                                      });
+                                    } else {
+                                      void backendClient.openPermissionSystemSettings(rec.permission_id);
+                                    }
+                                  }}
+                                  className="px-2.5 py-1 rounded-lg text-[11px] bg-white/10 hover:bg-white/16 border border-white/15 text-neutral-200 cursor-pointer whitespace-nowrap"
                                 >
                                   Open System Settings
                                 </button>
@@ -1378,6 +1638,67 @@ export default function SettingsModal() {
                           </SettingRow>
                         );
                       })}
+                    </SettingCard>
+
+                    <SettingCard>
+                      <SettingRow
+                        label="Authorized Folders"
+                        description="Restrict file tools to approved folders (`Read Only` blocks modification or deletion inside that folder)."
+                      >
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            value={newFolderPath}
+                            onChange={(e) => setNewFolderPath(e.target.value)}
+                            placeholder="~/Documents/Projects"
+                            className="rounded-lg bg-black/40 border border-white/10 px-2 py-1 text-xs text-white w-36"
+                          />
+                          <select
+                            value={newFolderAccess}
+                            onChange={(e) => setNewFolderAccess(e.target.value as "read_only" | "read_write")}
+                            className="rounded-lg bg-black/40 border border-white/10 px-1.5 py-1 text-[11px] text-white"
+                          >
+                            <option value="read_only">Read Only</option>
+                            <option value="read_write">Read & Write</option>
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!newFolderPath.trim()) return;
+                              void backendClient
+                                .addAuthorizedFolder(newFolderPath.trim(), newFolderAccess)
+                                .then((res) => {
+                                  setAuthFolders(res.folders);
+                                  setNewFolderPath("");
+                                })
+                                .catch((e) => setError(String(e)));
+                            }}
+                            className="rounded-lg border border-white/15 bg-white/10 hover:bg-white/15 px-2.5 py-1 text-[11px] text-white cursor-pointer"
+                          >
+                            Add
+                          </button>
+                        </div>
+                      </SettingRow>
+                      {(authFolders || settingsRuntime?.authorized_folders || []).map((f) => (
+                        <SettingRow
+                          key={f.path}
+                          label={f.label}
+                          description={`${f.path} · ${f.access === "read_only" ? "Read Only" : "Read & Write"}`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void backendClient
+                                .removeAuthorizedFolder(f.path)
+                                .then((res) => setAuthFolders(res.folders))
+                                .catch(() => {});
+                            }}
+                            className="px-2 py-1 rounded-lg text-[11px] bg-white/5 hover:bg-rose-500/20 border border-white/10 text-neutral-300 cursor-pointer"
+                          >
+                            Remove
+                          </button>
+                        </SettingRow>
+                      ))}
                     </SettingCard>
 
                     <SettingCard>
@@ -1800,6 +2121,118 @@ export default function SettingsModal() {
                       onResetCategory={() => void handleResetCategory("vision")}
                     />
                     <SettingCard>
+                      <SettingRow
+                        label="Camera Access"
+                        description={
+                          visionPerms?.camera === false
+                            ? "Camera permission is currently disabled in OS privacy settings."
+                            : `Available (${camerasList.length} camera${camerasList.length === 1 ? "" : "s"} detected without activation)`
+                        }
+                      >
+                        <span
+                          className={`rounded-full px-2.5 py-1 text-[11px] font-medium ${
+                            visionPerms?.camera === false
+                              ? "bg-amber-500/20 text-amber-200 border border-amber-400/30"
+                              : "bg-emerald-500/15 text-emerald-200 border border-emerald-400/25"
+                          }`}
+                        >
+                          {visionPerms?.camera === false ? "Permission Needed" : "Ready"}
+                        </span>
+                      </SettingRow>
+                      <SettingRow label="Camera Device">
+                        <div className="flex items-center gap-2">
+                          <select
+                            value={currentDraft.vision.default_camera}
+                            onChange={(e) =>
+                              void patchCategory("vision", { default_camera: Number(e.target.value) })
+                            }
+                            className="rounded-xl bg-black/40 border border-white/10 px-2.5 py-1.5 text-xs text-white max-w-[200px]"
+                          >
+                            {camerasList.length === 0 ? (
+                              <option value={0}>Default Camera (0)</option>
+                            ) : (
+                              camerasList.map((cam) => (
+                                <option key={cam.index} value={cam.index}>
+                                  {cam.name}
+                                </option>
+                              ))
+                            )}
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (cameraTesting) {
+                                setCameraTesting(false);
+                                setCameraPreviewUrl(null);
+                                setCameraTestNotice("Camera released.");
+                                void backendClient.stopVisionCamera().catch(() => {});
+                                return;
+                              }
+                              setCameraTesting(true);
+                              setCameraTestNotice("Starting camera...");
+                              void backendClient
+                                .startVisionCamera(currentDraft.vision.default_camera)
+                                .then(() => backendClient.getCameraFrame())
+                                .then((frame) => {
+                                  setCameraPreviewUrl(frame.preview_data_url);
+                                  setCameraTestNotice(`Live single test frame captured (${frame.width}x${frame.height}px).`);
+                                  return backendClient.stopVisionCamera();
+                                })
+                                .then(() => setCameraTesting(false))
+                                .catch((err) => {
+                                  setCameraTesting(false);
+                                  setCameraPreviewUrl(null);
+                                  setCameraTestNotice(String(err));
+                                  void backendClient.stopVisionCamera().catch(() => {});
+                                });
+                            }}
+                            className="rounded-xl border border-white/10 bg-white/5 hover:bg-white/10 px-2.5 py-1.5 text-[11px] text-white/85 whitespace-nowrap"
+                          >
+                            {cameraTesting ? "Stop Camera" : "Test Camera"}
+                          </button>
+                        </div>
+                      </SettingRow>
+                      {(cameraPreviewUrl || cameraTestNotice) && (
+                        <div className="px-4 py-2.5 border-t border-white/5 space-y-2">
+                          {cameraPreviewUrl && (
+                            <img
+                              src={cameraPreviewUrl}
+                              alt="Camera test frame"
+                              className={`max-h-36 rounded-lg border border-white/10 object-contain ${
+                                currentDraft.vision.mirror_preview ? "scale-x-[-1]" : ""
+                              }`}
+                            />
+                          )}
+                          {cameraTestNotice && (
+                            <p className="text-[11px] text-white/60">{cameraTestNotice}</p>
+                          )}
+                        </div>
+                      )}
+                      {(visionInfo?.displays || []).length > 0 && (
+                        <SettingRow label="Preferred Display">
+                          <select
+                            value={currentDraft.vision.default_display ?? 0}
+                            onChange={(e) =>
+                              void patchCategory("vision", { default_display: Number(e.target.value) })
+                            }
+                            className="rounded-xl bg-black/40 border border-white/10 px-2.5 py-1.5 text-xs text-white max-w-[220px]"
+                          >
+                            {(visionInfo?.displays || []).map((d, idx) => (
+                              <option key={String(d.display_id ?? idx)} value={idx}>
+                                Display {idx + 1} ({String(d.width ?? "?")}×{String(d.height ?? "?")})
+                              </option>
+                            ))}
+                          </select>
+                        </SettingRow>
+                      )}
+                      <SettingRow
+                        label="Visual Processing Capabilities"
+                        description={`OCR: ${visionInfo?.ocr_capabilities?.active_backend || "local"} · Model: ${visionInfo?.vision_model || "qwen3-vl:4b"}`}
+                      >
+                        <span className="rounded-full bg-white/10 px-2.5 py-1 text-[11px] text-white/80">
+                          {visionInfo?.vision_model_loaded ? "OCR + Vision LLM" : "OCR Active"}
+                        </span>
+                      </SettingRow>
                       <SettingRow label="Mirror Camera Preview">
                         <ToggleSwitch
                           checked={currentDraft.vision.mirror_preview}
@@ -1812,7 +2245,7 @@ export default function SettingsModal() {
                           onChange={(v) => void patchCategory("vision", { exclude_overlay_from_captures: v })}
                         />
                       </SettingRow>
-                      <SettingRow label="Apple Vision OCR Threshold">
+                      <SettingRow label="OCR Confidence Threshold">
                         <SliderControl
                           value={currentDraft.vision.ocr_threshold}
                           min={0.1}
@@ -1876,7 +2309,11 @@ export default function SettingsModal() {
                   <div className="space-y-4">
                     <SectionHeader
                       title="Performance"
-                      description="Tune FPS, particle count, and rendering resolution for Apple Silicon M5 (16 GB unified memory)."
+                      description={
+                        settingsRuntime?.platform?.system === "Darwin"
+                          ? "Tune FPS, particle count, and rendering resolution for Apple Silicon (16 GB unified memory)."
+                          : "Tune FPS, particle count, and rendering resolution for your system hardware."
+                      }
                       onResetCategory={() => void handleResetCategory("performance")}
                     />
                     <div className="flex flex-wrap gap-2">
@@ -1938,6 +2375,104 @@ export default function SettingsModal() {
                         />
                       </SettingRow>
                     </SettingCard>
+                  </div>
+                )}
+
+                {section === "system" && (
+                  <div className="space-y-4">
+                    {(() => {
+                      const hw = hwProfile || settingsRuntime?.hardware_intelligence || null;
+                      const primaryGpu = hw?.gpus?.[0];
+                      const accelVerified = (hw?.accelerations || [])
+                        .filter((a) => a.verified_available && a.backend !== "cpu" && a.backend !== "onnx_cpu")
+                        .map((a) => a.backend.replace("apple_metal", "Metal").replace("nvidia_cuda", "CUDA").replace("directml", "DirectML").replace("amd_rocm", "ROCm"));
+                      const asrRt = (hw?.runtimes || []).find((r) => r.category === "asr");
+                      const visRt = (hw?.runtimes || []).find((r) => r.category === "vision");
+                      const ttsReady = (hw?.runtimes || []).some((r) => r.category === "tts" && r.ready);
+                      return (
+                        <>
+                          <div className="flex items-start justify-between gap-3">
+                            <SectionHeader
+                              title="Hardware Intelligence"
+                              description="Read-only local system, memory, graphics, and AI runtime summary."
+                            />
+                            <button
+                              type="button"
+                              disabled={hwRefreshing}
+                              onClick={() => {
+                                setHwRefreshing(true);
+                                void backendClient
+                                  .getHardwareIntelligence(true)
+                                  .then((res) => {
+                                    if (res.hardware_intelligence) setHwProfile(res.hardware_intelligence);
+                                  })
+                                  .catch(() => {})
+                                  .finally(() => setHwRefreshing(false));
+                              }}
+                              className="rounded-xl border border-white/10 bg-white/5 hover:bg-white/10 px-3 py-1.5 text-xs text-white/85 whitespace-nowrap cursor-pointer disabled:opacity-50"
+                            >
+                              {hwRefreshing ? "Refreshing..." : "Refresh"}
+                            </button>
+                          </div>
+                          <SettingCard>
+                            <SettingRow label="Operating System">
+                              <span className="text-xs text-neutral-200">
+                                {hw ? `${hw.os_info.os_name} ${hw.os_info.os_version}` : "Detecting..."}
+                              </span>
+                            </SettingRow>
+                            <SettingRow label="Processor">
+                              <span className="text-xs text-neutral-200">
+                                {hw
+                                  ? `${hw.processor.model} (${hw.processor.architecture}${hw.processor.physical_cores ? `, ${hw.processor.physical_cores}C/${hw.processor.logical_cores}T` : ""})`
+                                  : "Unavailable"}
+                              </span>
+                            </SettingRow>
+                            <SettingRow label="Memory">
+                              <span className="text-xs text-neutral-200">
+                                {hw && hw.memory.total_physical_gb != null
+                                  ? `${hw.memory.total_physical_gb} GB${hw.memory.unified_memory ? " unified memory" : " RAM"} · ${hw.memory.available_physical_gb ?? "?"} GB available`
+                                  : "Unavailable"}
+                              </span>
+                            </SettingRow>
+                            <SettingRow label="Graphics Processor">
+                              <span className="text-xs text-neutral-200">
+                                {primaryGpu
+                                  ? primaryGpu.unified_memory
+                                    ? `${primaryGpu.name} (unified)`
+                                    : primaryGpu.dedicated_vram_gb != null
+                                      ? `${primaryGpu.name} (${primaryGpu.dedicated_vram_gb} GB VRAM)`
+                                      : primaryGpu.name
+                                  : "CPU-only / Unavailable"}
+                              </span>
+                            </SettingRow>
+                            <SettingRow label="AI Acceleration">
+                              <span className="text-xs text-neutral-200">
+                                {accelVerified.length > 0 ? `${accelVerified.join(", ")} available` : "CPU execution"}
+                              </span>
+                            </SettingRow>
+                            <SettingRow label="Available Storage">
+                              <span className="text-xs text-neutral-200">
+                                {hw?.storage?.primary_available_gb != null
+                                  ? `${hw.storage.primary_available_gb} GB free of ${hw.storage.primary_total_gb ?? "?"} GB`
+                                  : "Unavailable"}
+                              </span>
+                            </SettingRow>
+                            <SettingRow label="Local AI Service">
+                              <span className="text-xs text-neutral-200">
+                                {hw?.ollama_status?.reachable
+                                  ? `Local AI service running (${hw.ollama_status.installed_models.length} installed)`
+                                  : "Local AI service stopped"}
+                              </span>
+                            </SettingRow>
+                            <SettingRow label="Voice & Vision Runtimes">
+                              <span className="text-xs text-neutral-200">
+                                {`Speech ${asrRt?.ready ? "available" : "unavailable"} · TTS ${ttsReady ? "ready" : "unavailable"} · Vision ${visRt?.ready ? "ready" : "OCR only"}`}
+                              </span>
+                            </SettingRow>
+                          </SettingCard>
+                        </>
+                      );
+                    })()}
                   </div>
                 )}
 

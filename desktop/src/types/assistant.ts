@@ -354,11 +354,25 @@ export interface VisionWindowInfo {
 export interface VisionStatus {
   vision_model?: string;
   vision_model_loaded?: boolean;
+  vision_model_info?: {
+    model?: string;
+    available?: boolean;
+    ollama_reachable?: boolean;
+    preferred_compute_note?: string;
+    ocr_fallback_ready?: boolean;
+    reason?: string;
+  };
+  ocr_capabilities?: {
+    os_family?: string;
+    active_backend?: string;
+    engines?: Array<{ name: string; available: boolean }>;
+  };
   permissions?: {
     screen_recording?: boolean;
     camera?: boolean;
     accessibility?: boolean;
   };
+  detailed_permissions?: Record<string, DetailedPermissionItem>;
   displays?: Array<Record<string, unknown>>;
   screen_session?: {
     active?: boolean;
@@ -368,6 +382,7 @@ export interface VisionStatus {
   camera?: {
     active?: boolean;
     device_index?: number | null;
+    device_name?: string | null;
     started_at?: string | null;
   };
   gesture?: Record<string, unknown>;
@@ -464,6 +479,7 @@ export type SettingsCategoryId =
   | "vision"
   | "shortcuts"
   | "performance"
+  | "system"
   | "developer"
   | "about";
 
@@ -553,6 +569,11 @@ export interface FullAppSettings {
   ai: {
     active_model: string;
     default_model: string;
+    selection_mode?: "manual" | "automatic";
+    performance_profile?: "fast" | "balanced" | "maximum_intelligence";
+    vision_model?: string | null;
+    embedding_model?: string | null;
+    last_working_config?: Record<string, unknown> | null;
     num_ctx: number;
     temperature: number;
     top_p: number;
@@ -562,7 +583,7 @@ export interface FullAppSettings {
     custom_instructions: string;
   };
   voice: {
-    tts_engine: "auto" | "qwen3-tts" | "chatterbox" | "kokoro" | "macos";
+    tts_engine: "auto" | "qwen3-tts" | "chatterbox" | "kokoro" | "macos" | "windows-sapi";
     performance_mode: "balanced" | "max_quality" | "low_latency" | "low_memory";
     expression_intensity: number;
     natural_expressions: boolean;
@@ -574,12 +595,14 @@ export interface FullAppSettings {
     friday_speed: number;
     friday_volume: number;
     output_device: string | null;
+    auto_fallback_device?: boolean;
     auto_speak_replies: boolean;
     speak_typed_replies: boolean;
     startup_greeting_text: string;
   };
   mic: {
     input_device: string | null;
+    auto_fallback_device?: boolean;
     vad_threshold: number;
     noise_suppression: boolean;
     echo_cancellation: boolean;
@@ -623,6 +646,12 @@ export interface FullAppSettings {
     conversation_retention_days: number;
     task_retention_days: number;
     autonomy_mode: "assisted" | "intelligent" | "autonomous";
+    voice_enabled?: boolean;
+    camera_enabled?: boolean;
+    screen_understanding_enabled?: boolean;
+    browser_integration_enabled?: boolean;
+    clipboard_enabled?: boolean;
+    authorized_folders?: Array<{ path: string; access: "read_only" | "read_write"; label?: string }>;
   };
   browser?: {
     preferred_browser_source: "auto" | "personal_chrome" | "managed";
@@ -650,6 +679,8 @@ export interface FullAppSettings {
   };
   vision: {
     default_camera: number;
+    default_display?: number;
+    auto_fallback_camera?: boolean;
     camera_resolution: "480p" | "720p" | "1080p";
     mirror_preview: boolean;
     analysis_quality: "fast" | "balanced" | "high";
@@ -686,11 +717,171 @@ export interface FullAppSettings {
   };
 }
 
+export interface HardwareIntelligenceProfile {
+  schema_version: string;
+  captured_at: string;
+  detection_duration_ms: number;
+  confidence: "high" | "medium" | "low";
+  from_cache?: boolean;
+  os_info: {
+    os_name: string;
+    os_version: string;
+    os_family: string;
+    os_architecture: string;
+    process_architecture: string;
+    platform_target: string;
+    native_execution?: boolean | null;
+    translated_execution?: boolean | null;
+    translation_layer?: string | null;
+  };
+  processor: {
+    manufacturer: string;
+    model: string;
+    architecture: string;
+    physical_cores?: number | null;
+    logical_cores?: number | null;
+    instruction_sets?: string[];
+  };
+  memory: {
+    total_physical_gb?: number | null;
+    available_physical_gb?: number | null;
+    used_physical_gb?: number | null;
+    utilization_percent?: number | null;
+    unified_memory: boolean;
+    memory_pressure: string;
+  };
+  gpus: Array<{
+    name: string;
+    manufacturer: string;
+    gpu_type: string;
+    dedicated_vram_gb?: number | null;
+    available_vram_gb?: number | null;
+    shared_memory_gb?: number | null;
+    unified_memory: boolean;
+    recommended_working_set_gb?: number | null;
+    driver_version?: string | null;
+    acceleration_interfaces: string[];
+  }>;
+  storage: {
+    primary_total_gb?: number | null;
+    primary_available_gb?: number | null;
+    separate_model_volume?: boolean;
+    volumes?: Array<{
+      role: string;
+      path: string;
+      total_gb?: number | null;
+      available_gb?: number | null;
+      separate_from_app_volume?: boolean;
+    }>;
+  };
+  accelerations: Array<{
+    backend: string;
+    hardware_present: boolean;
+    driver_available?: boolean | null;
+    runtime_installed: boolean;
+    verified_available: boolean;
+    status: string;
+    notes: string;
+  }>;
+  runtimes: Array<{
+    runtime_id: string;
+    category: string;
+    installed: boolean;
+    ready: boolean;
+    supported_acceleration: string[];
+    detail: string;
+  }>;
+  ollama_status: {
+    reachable: boolean;
+    configured_model: string;
+    vision_model: string;
+    installed_models: string[];
+    running_models: Array<{ name: string; size_gb?: number; size_vram_gb?: number }>;
+    error?: string | null;
+  };
+  limitations?: string[];
+}
 export interface DetailedPermissionItem {
   label: string;
   status: "granted" | "denied" | "not_requested" | "restricted" | "unknown";
   granted: boolean;
   reason: string;
+  backend?: string;
+  settings_url?: string;
+}
+
+export interface ModelRecommendationReport {
+  selection_mode: "manual" | "automatic";
+  performance_profile: "fast" | "balanced" | "maximum_intelligence";
+  preserves_existing_configuration: boolean;
+  current_configuration: Record<string, string | null>;
+  recommended_configuration: Record<string, string | null>;
+  effective_configuration: Record<string, string | null>;
+  active_llm_status?: {
+    model_id: string;
+    status_label: string;
+    estimated_runtime_memory_gb: number;
+    acceleration_used: string;
+    explanation: string;
+  };
+  recommended_llm_status?: {
+    model_id: string;
+    status_label: string;
+    estimated_runtime_memory_gb: number;
+    acceleration_used: string;
+    explanation: string;
+  };
+  components?: Record<
+    string,
+    Array<{
+      model_id: string;
+      runtime_name: string;
+      installed: boolean;
+      active: boolean;
+      compatible: boolean;
+      runtime_ready: boolean;
+      practicality: string;
+      status_label: string;
+      estimated_runtime_memory_gb: number;
+      acceleration_used: string;
+      explanation: string;
+      warnings: string[];
+    }>
+  >;
+  memory_budget?: {
+    estimated_peak_total_gb: number;
+    explanation: string;
+    fits_unified_or_system_ram: boolean;
+    fits_dedicated_vram?: boolean | null;
+  };
+  embedding_compatibility?: {
+    configured_model: string;
+    compatible_without_migration: boolean;
+    migration_required: boolean;
+    message: string;
+  };
+  limitations?: string[];
+}
+
+export interface ManagedPermissionRecord {
+  permission_id: string;
+  label: string;
+  description: string;
+  feature: string;
+  platform: string;
+  level: "routine" | "persistent_preference" | "critical";
+  os_status: string;
+  user_preference: boolean | null;
+  effective_status: string;
+  effective_allowed: boolean;
+  last_verified_at: string;
+  available_action: string;
+  persistent_supported: boolean;
+  os_confirmation_required: boolean;
+  per_action_approval_required: boolean;
+  settings_url?: string | null;
+  preference_key?: string | null;
+  note?: string;
 }
 
 export interface SettingsRuntimeInfo {
@@ -712,9 +903,27 @@ export interface SettingsRuntimeInfo {
   services?: Record<string, { label: string; available: boolean; detail: string }>;
   voices: Array<{ id: string; label: string; lang: string }>;
   tts_engines?: Record<string, { label: string; available: boolean; role: string }>;
-  input_devices: Array<{ index: number; name: string }>;
-  output_devices: Array<{ index: number; name: string }>;
+  input_devices: Array<{
+    index: number;
+    name: string;
+    device_id?: string;
+    host_api?: string;
+    is_default?: boolean;
+    device_category?: string;
+  }>;
+  output_devices: Array<{
+    index: number;
+    name: string;
+    device_id?: string;
+    host_api?: string;
+    is_default?: boolean;
+    device_category?: string;
+  }>;
   detailed_permissions?: Record<string, DetailedPermissionItem>;
+  permission_records?: ManagedPermissionRecord[];
+  authorized_folders?: Array<{ path: string; access: "read_only" | "read_write"; label: string; exists: boolean }>;
+  hardware_intelligence?: HardwareIntelligenceProfile;
+  model_recommendations?: ModelRecommendationReport;
   unsupported_options: string[];
   restart_required_fields: string[];
 }

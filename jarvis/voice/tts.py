@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import platform as _platform
 import shutil
 import subprocess
 import sys
@@ -28,6 +29,11 @@ from jarvis.voice.expression import (
 )
 
 logger = logging.getLogger("jarvis.voice.tts")
+
+
+def is_apple_silicon_mlx_supported() -> bool:
+    """Return True only on Apple Silicon macOS where `mlx_audio` is supported."""
+    return sys.platform == "darwin" and _platform.machine().strip().lower() in {"arm64", "aarch64"}
 
 # Maps human-readable identity voice descriptions to Kokoro v1.0 voice IDs.
 VOICE_PROFILE_MAP: Dict[str, str] = {
@@ -295,7 +301,7 @@ class IsolatedTTSWorkerClient:
         return None
 
     def is_runtime_available(self) -> bool:
-        return self.resolve_python() is not None
+        return is_apple_silicon_mlx_supported() and self.resolve_python() is not None
 
     def _schedule_idle_unload(self) -> None:
         if self._idle_timer is not None:
@@ -485,7 +491,7 @@ class Qwen3TTSProvider(BaseTTSProvider):
         return None
 
     def is_available(self) -> bool:
-        return self.worker.is_runtime_available() and self._resolved_model_dir() is not None
+        return is_apple_silicon_mlx_supported() and self.worker.is_runtime_available() and self._resolved_model_dir() is not None
 
     def supports_language(self, lang: str) -> bool:
         return lang.strip().lower() in {"en", "en-gb", "en-us", "zh", "ja", "ko", "de", "fr", "es"}
@@ -579,7 +585,7 @@ class ChatterboxMultilingualProvider(BaseTTSProvider):
         return None
 
     def is_available(self) -> bool:
-        return self.worker.is_runtime_available() and self._resolved_model_dir() is not None
+        return is_apple_silicon_mlx_supported() and self.worker.is_runtime_available() and self._resolved_model_dir() is not None
 
     def supports_language(self, lang: str) -> bool:
         return lang.strip().lower() in {"en", "hi", "hinglish", "hi-in"}
@@ -772,7 +778,7 @@ class MacOSSayTTSProvider(BaseTTSProvider):
     name = "macos-say"
 
     def is_available(self) -> bool:
-        return shutil.which("say") is not None
+        return sys.platform == "darwin" and shutil.which("say") is not None
 
     def supports_language(self, lang: str) -> bool:
         return True
@@ -820,8 +826,161 @@ class MacOSSayTTSProvider(BaseTTSProvider):
                 os.unlink(tmp_wav)
 
 
+class WindowsSapiTTSProvider(BaseTTSProvider):
+    """Offline native Windows SAPI5 fallback (zero cloud dependencies, Windows-only)."""
+
+    name = "windows-sapi"
+
+    def is_available(self) -> bool:
+        return sys.platform == "win32"
+
+    def supports_language(self, lang: str) -> bool:
+        return lang.strip().lower() in {"en", "en-gb", "en-us", "hi", "hinglish"}
+
+    def available_speakers(self) -> List[str]:
+        return ["Microsoft George", "Microsoft Hazel", "Microsoft Zira", "Microsoft David", "System Default"]
+
+    def load(self) -> None:
+        if not self.is_available():
+            raise RuntimeError("Windows SAPI TTS is only available on Windows.")
+        self._loaded = True
+
+    def _select_voice_hint(self, voice: str, personality_id: str) -> str:
+        low = (voice or "").lower()
+        if any(k in low for k in ("female", "friday", "hazel", "zira", "samantha")):
+            return "female"
+        if any(k in low for k in ("male", "jarvis", "george", "daniel", "david")):
+            return "male"
+        return "female" if personality_id.strip().lower() == "friday" else "male"
+
+    def synthesize(
+        self,
+        text: str,
+        *,
+        voice: str,
+        language: str,
+        speed: float,
+        volume: float,
+        directive: Optional[ExpressionDirective] = None,
+        personality_id: str = "jarvis",
+    ) -> Tuple[np.ndarray, int]:
+        if not self.is_available():
+            raise RuntimeError("Windows SAPI TTS is unavailable on this platform.")
+        gender_hint = self._select_voice_hint(voice, personality_id)
+        rate_sapi = max(-6, min(6, int(round((float(speed) - 1.0) * 6.0))))
+        vol_sapi = max(0, min(100, int(round(float(volume) * 100.0))))
+        fd, tmp_wav = tempfile.mkstemp(prefix="jarvis_sapi_", suffix=".wav")
+        os.close(fd)
+        try:
+            try:
+                import win32com.client  # type: ignore
+
+                sp = win32com.client.Dispatch("SAPI.SpVoice")
+                sp.Rate = rate_sapi
+                sp.Volume = vol_sapi
+                stream = win32com.client.Dispatch("SAPI.SpFileStream")
+                stream.Open(tmp_wav, 3)
+                sp.AudioOutputStream = stream
+                sp.Speak(text)
+                stream.Close()
+            except ImportError:
+                ps = shutil.which("powershell.exe") or shutil.which("powershell")
+                if not ps:
+                    raise RuntimeError("Neither win32com nor PowerShell SAPI is available on Windows.")
+                escaped_text = text.replace("'", "''")
+                escaped_wav = tmp_wav.replace("'", "''")
+                ps_script = (
+                    "Add-Type -AssemblyName System.Speech; "
+                    "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                    f"$s.Rate = {rate_sapi}; $s.Volume = {vol_sapi}; "
+                    f"try {{ $s.SelectVoiceByHints('{gender_hint}') }} catch {{}}; "
+                    f"$s.SetOutputToWaveFile('{escaped_wav}'); "
+                    f"$s.Speak('{escaped_text}'); "
+                    "$s.Dispose()"
+                )
+                proc = subprocess.run([ps, "-NoProfile", "-Command", ps_script], capture_output=True, text=True, check=False)
+                if proc.returncode != 0:
+                    raise RuntimeError(f"Windows System.Speech synthesis failed: {proc.stderr.strip()}")
+            with wave.open(tmp_wav, "rb") as wf:
+                sr = wf.getframerate()
+                ch = max(1, wf.getnchannels())
+                pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+                if ch > 1 and pcm.size >= ch:
+                    pcm = pcm.reshape(-1, ch).mean(axis=1)
+            return pcm, int(sr)
+        finally:
+            if os.path.exists(tmp_wav):
+                os.unlink(tmp_wav)
+
+
+class LinuxEspeakTTSProvider(BaseTTSProvider):
+    """Offline Linux eSpeak NG / eSpeak fallback when Kokoro-82M is unavailable."""
+
+    name = "linux-espeak"
+
+    def _binary(self) -> Optional[str]:
+        if not sys.platform.startswith("linux"):
+            return None
+        return shutil.which("espeak-ng") or shutil.which("espeak")
+
+    def is_available(self) -> bool:
+        return self._binary() is not None
+
+    def supports_language(self, lang: str) -> bool:
+        return lang.strip().lower() in {"en", "en-gb", "en-us", "hi", "hinglish"}
+
+    def available_speakers(self) -> List[str]:
+        return ["en-gb", "en-us", "hi"]
+
+    def load(self) -> None:
+        if not self.is_available():
+            raise RuntimeError("Linux eSpeak fallback requires espeak-ng or espeak.")
+        self._loaded = True
+
+    def synthesize(
+        self,
+        text: str,
+        *,
+        voice: str,
+        language: str,
+        speed: float,
+        volume: float,
+        directive: Optional[ExpressionDirective] = None,
+        personality_id: str = "jarvis",
+    ) -> Tuple[np.ndarray, int]:
+        binary = self._binary()
+        if not binary:
+            raise RuntimeError("Linux eSpeak fallback is unavailable on this platform.")
+        wpm = max(95, min(280, int(round(165 * float(speed)))))
+        lang_code = "hi" if (directive and directive.language == "hi") or language.startswith("hi") else "en-gb"
+        fd, tmp_wav = tempfile.mkstemp(prefix="jarvis_espeak_", suffix=".wav")
+        os.close(fd)
+        try:
+            proc = subprocess.run(
+                [binary, "-v", lang_code, "-s", str(wpm), "-w", tmp_wav, text],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"Linux eSpeak failed: {proc.stderr.strip()}")
+            with wave.open(tmp_wav, "rb") as wf:
+                sr = wf.getframerate()
+                ch = max(1, wf.getnchannels())
+                pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+                if ch > 1 and pcm.size >= ch:
+                    pcm = pcm.reshape(-1, ch).mean(axis=1)
+            gain = max(0.0, min(1.5, float(volume)))
+            if gain != 1.0:
+                pcm = np.clip(pcm * gain, -1.0, 1.0).astype(np.float32)
+            return pcm, int(sr)
+        finally:
+            if os.path.exists(tmp_wav):
+                os.unlink(tmp_wav)
+
+
 class VoiceSynthesizer:
-    """Orchestrates Qwen3-TTS, Chatterbox Multilingual, Kokoro-82M, and macOS `say` with fallback."""
+    """Orchestrates Qwen3-TTS, Chatterbox, portable Kokoro-82M, and native OS fallbacks."""
 
     def __init__(
         self,
@@ -866,6 +1025,8 @@ class VoiceSynthesizer:
         )
         self.kokoro_provider = KokoroTTSProvider(str(self.kokoro_model_path), str(self.kokoro_voices_path))
         self.macos_provider = MacOSSayTTSProvider()
+        self.windows_provider = WindowsSapiTTSProvider()
+        self.linux_provider = LinuxEspeakTTSProvider()
         self.qwen_provider = Qwen3TTSProvider(self._worker, model_path=qwen3_tts_model_path)
         self.chatterbox_provider = ChatterboxMultilingualProvider(
             self._worker,
@@ -880,6 +1041,10 @@ class VoiceSynthesizer:
             "kokoro-82m": self.kokoro_provider,
             "macos": self.macos_provider,
             "macos-say": self.macos_provider,
+            "windows-sapi": self.windows_provider,
+            "sapi": self.windows_provider,
+            "linux-espeak": self.linux_provider,
+            "espeak": self.linux_provider,
         }
         self._cue_manager = ConversationalCueManager()
         self._disabled_until: Dict[str, float] = {}
@@ -940,6 +1105,15 @@ class VoiceSynthesizer:
         if auto_language_detection is not None:
             self.auto_language_detection = bool(auto_language_detection)
 
+    def _native_os_fallback_providers(self) -> List[BaseTTSProvider]:
+        if sys.platform == "darwin":
+            return [self.macos_provider]
+        if sys.platform == "win32":
+            return [self.windows_provider]
+        if sys.platform.startswith("linux"):
+            return [self.linux_provider]
+        return []
+
     def _init_backend(self) -> None:
         if self.kokoro_provider.is_available():
             try:
@@ -951,11 +1125,15 @@ class VoiceSynthesizer:
                 logger.warning("Kokoro-82M init failed (%s); falling back.", exc)
         if self.macos_provider.is_available():
             self._backend = "macos-say"
+        elif self.windows_provider.is_available():
+            self._backend = "windows-sapi"
+        elif self.linux_provider.is_available():
+            self._backend = "linux-espeak"
         else:
             self._backend = "unavailable"
 
     def _select_candidate_chain(self, directive: ExpressionDirective) -> List[BaseTTSProvider]:
-        """Select ordered list of TTS providers with safe fallbacks for text language & performance."""
+        """Select ordered list of TTS providers with safe fallbacks for OS, language & performance."""
         now = time.monotonic()
 
         def _ready(p: BaseTTSProvider) -> bool:
@@ -964,37 +1142,45 @@ class VoiceSynthesizer:
 
         req = self.tts_engine.strip().lower()
         perf = self.performance_mode.strip().lower()
+        native_fb = [p for p in self._native_os_fallback_providers() if p.is_available()]
 
         if req in ("macos", "macos-say"):
-            return [self.macos_provider]
+            return [self.macos_provider] if self.macos_provider.is_available() else (
+                [p for p in (self.kokoro_provider, *native_fb) if _ready(p)] or native_fb
+            )
+
+        if req in ("windows-sapi", "sapi"):
+            return [self.windows_provider] if self.windows_provider.is_available() else (
+                [p for p in (self.kokoro_provider, *native_fb) if _ready(p)] or native_fb
+            )
 
         if req in ("kokoro", "kokoro-82m"):
-            return [p for p in (self.kokoro_provider, self.macos_provider) if _ready(p)] or [self.macos_provider]
+            return [p for p in (self.kokoro_provider, *native_fb) if _ready(p)] or native_fb or [self.kokoro_provider]
 
         if req == "qwen3-tts":
-            order: List[BaseTTSProvider] = [self.qwen_provider, self.kokoro_provider, self.macos_provider]
+            order: List[BaseTTSProvider] = [self.qwen_provider, self.kokoro_provider, *native_fb]
             if directive.language in ("hi", "hinglish") and _ready(self.chatterbox_provider):
                 # Qwen3-TTS 0.6B does not officially support Hindi; fall back cleanly to Chatterbox/Kokoro
-                order = [self.chatterbox_provider, self.kokoro_provider, self.macos_provider]
-            return [p for p in order if _ready(p)] or [self.macos_provider]
+                order = [self.chatterbox_provider, self.kokoro_provider, *native_fb]
+            return [p for p in order if _ready(p)] or native_fb or [self.kokoro_provider]
 
         if req in ("chatterbox", "chatterbox-multilingual"):
             return [
-                p for p in (self.chatterbox_provider, self.kokoro_provider, self.macos_provider) if _ready(p)
-            ] or [self.macos_provider]
+                p for p in (self.chatterbox_provider, self.kokoro_provider, *native_fb) if _ready(p)
+            ] or native_fb or [self.kokoro_provider]
 
-        # Automatic selection: respect performance mode & language
+        # Automatic selection: respect platform availability, performance mode & language
         if perf in ("low_latency", "low_memory"):
-            return [p for p in (self.kokoro_provider, self.macos_provider) if _ready(p)] or [self.macos_provider]
+            return [p for p in (self.kokoro_provider, *native_fb) if _ready(p)] or native_fb or [self.kokoro_provider]
 
         if directive.language in ("hi", "hinglish"):
-            # Hindi & Hinglish -> Chatterbox Multilingual when available, else Kokoro Hindi -> macOS say
-            candidates = [self.chatterbox_provider, self.kokoro_provider, self.macos_provider]
+            # Hindi & Hinglish -> Chatterbox Multilingual when available (Apple Silicon), else Kokoro Hindi -> native fallback
+            candidates: List[BaseTTSProvider] = [self.chatterbox_provider, self.kokoro_provider, *native_fb]
         else:
-            # English -> Qwen3-TTS primary, else Kokoro-82M -> macOS say
-            candidates = [self.qwen_provider, self.kokoro_provider, self.macos_provider]
+            # English -> Qwen3-TTS primary on Apple Silicon, portable Kokoro-82M primary on Windows/Linux -> native fallback
+            candidates = [self.qwen_provider, self.kokoro_provider, *native_fb]
 
-        return [p for p in candidates if _ready(p)] or [self.macos_provider]
+        return [p for p in candidates if _ready(p)] or native_fb or [self.kokoro_provider]
 
     def maybe_build_spoken_text(
         self,
@@ -1104,11 +1290,14 @@ class VoiceSynthesizer:
             "configured_engine": self.tts_engine,
             "performance_mode": self.performance_mode,
             "active_engine": self._last_used_engine or self.backend_name,
+            "apple_silicon_mlx": is_apple_silicon_mlx_supported(),
             "engines": {
                 "qwen3-tts": self.qwen_provider.health(),
                 "chatterbox": self.chatterbox_provider.health(),
                 "kokoro": self.kokoro_provider.health(),
                 "macos": self.macos_provider.health(),
+                "windows-sapi": self.windows_provider.health(),
+                "linux-espeak": self.linux_provider.health(),
             },
             "worker": self._worker.health(),
         }

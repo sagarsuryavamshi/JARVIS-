@@ -236,6 +236,18 @@ interface AssistantStoreState {
 
 const DEFAULT_PERSONALITY = BUILTIN_PROFILES.jarvis;
 
+function isFloatingViewWindow(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get("view") === "floating"
+  );
+}
+
+let lastInvokedFloatingEnabled: boolean | null = null;
+let lastInvokedCloseBehavior: boolean | null = null;
+let lastInvokedTrayKey = "";
+let lastEmittedThemeSyncKey = "";
+
 export const useAssistantStore = create<AssistantStoreState>((set) => ({
   operationalState: "connecting",
   personality: typeof window !== "undefined" ? loadInitialPersonality() : DEFAULT_PERSONALITY,
@@ -307,17 +319,37 @@ export const useAssistantStore = create<AssistantStoreState>((set) => ({
     } catch {
       // ignore storage error
     }
-    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-      void invoke("emit_sync_event", {
-        eventName: "sync-theme-preview",
-        payload: { theme: appSettings.appearance.theme, settings: appSettings },
-      }).catch(() => {});
-      void invoke("set_floating_enabled", {
-        enabled: appSettings.floating.enabled,
-      }).catch(() => {});
-      void invoke("set_close_behavior", {
-        minimizeToTray: appSettings.general.close_behavior === "minimize_to_tray",
-      }).catch(() => {});
+    if (
+      typeof window !== "undefined" &&
+      "__TAURI_INTERNALS__" in window &&
+      !isFloatingViewWindow()
+    ) {
+      const themeSyncKey = JSON.stringify({
+        t: appSettings.appearance.theme,
+        a: appSettings.appearance,
+        o: appSettings.orb,
+        f: appSettings.floating,
+      });
+      if (themeSyncKey !== lastEmittedThemeSyncKey) {
+        lastEmittedThemeSyncKey = themeSyncKey;
+        void invoke("emit_sync_event", {
+          eventName: "sync-theme-preview",
+          payload: { theme: appSettings.appearance.theme, settings: appSettings },
+        }).catch(() => {});
+      }
+      if (lastInvokedFloatingEnabled !== appSettings.floating.enabled) {
+        lastInvokedFloatingEnabled = appSettings.floating.enabled;
+        void invoke("set_floating_enabled", {
+          enabled: appSettings.floating.enabled,
+        }).catch(() => {});
+      }
+      const nextMinToTray = appSettings.general.close_behavior === "minimize_to_tray";
+      if (lastInvokedCloseBehavior !== nextMinToTray) {
+        lastInvokedCloseBehavior = nextMinToTray;
+        void invoke("set_close_behavior", {
+          minimizeToTray: nextMinToTray,
+        }).catch(() => {});
+      }
     }
     const isLight = isLightThemeId(resolvedTheme);
     const starCfg = isLight
@@ -341,11 +373,24 @@ export const useAssistantStore = create<AssistantStoreState>((set) => ({
       const targetTheme =
         previewSettings?.appearance.theme || prev.appSettings?.appearance.theme || "midnight_black";
       const resolvedTheme = applyThemeToDocument(targetTheme);
-      if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-        void invoke("emit_sync_event", {
-          eventName: "sync-theme-preview",
-          payload: { theme: targetTheme, preview: previewSettings },
-        }).catch(() => {});
+      if (
+        typeof window !== "undefined" &&
+        "__TAURI_INTERNALS__" in window &&
+        !isFloatingViewWindow()
+      ) {
+        const themeSyncKey = JSON.stringify({
+          t: targetTheme,
+          p: previewSettings
+            ? { a: previewSettings.appearance, o: previewSettings.orb, f: previewSettings.floating }
+            : null,
+        });
+        if (themeSyncKey !== lastEmittedThemeSyncKey) {
+          lastEmittedThemeSyncKey = themeSyncKey;
+          void invoke("emit_sync_event", {
+            eventName: "sync-theme-preview",
+            payload: { theme: targetTheme, preview: previewSettings },
+          }).catch(() => {});
+        }
       }
       return { previewSettings, resolvedTheme };
     }),
@@ -639,42 +684,68 @@ export const useAssistantStore = create<AssistantStoreState>((set) => ({
       let interfaceMode = prev.interfaceMode;
       let initialInterfaceModeApplied = prev.initialInterfaceModeApplied;
       if (incomingSettings && !prev.previewSettings) {
+        const sameTheme =
+          prev.appSettings?.appearance.theme === incomingSettings.appearance.theme;
         appSettings = incomingSettings;
-        resolvedTheme = applyThemeToDocument(incomingSettings.appearance.theme);
+        resolvedTheme = sameTheme
+          ? prev.resolvedTheme
+          : applyThemeToDocument(incomingSettings.appearance.theme);
         if (!initialInterfaceModeApplied) {
           interfaceMode = incomingSettings.chat.default_mode;
           initialInterfaceModeApplied = true;
         }
-        try {
-          window.localStorage.setItem(THEME_STORAGE_KEY, incomingSettings.appearance.theme);
-        } catch {
-          // ignore
+        if (!sameTheme) {
+          try {
+            window.localStorage.setItem(THEME_STORAGE_KEY, incomingSettings.appearance.theme);
+          } catch {
+            // ignore
+          }
         }
-        if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-          void invoke("set_floating_enabled", {
-            enabled: incomingSettings.floating.enabled,
-          }).catch(() => {});
-          void invoke("set_close_behavior", {
-            minimizeToTray: incomingSettings.general.close_behavior === "minimize_to_tray",
-          }).catch(() => {});
+        if (
+          typeof window !== "undefined" &&
+          "__TAURI_INTERNALS__" in window &&
+          !isFloatingViewWindow()
+        ) {
+          if (lastInvokedFloatingEnabled !== incomingSettings.floating.enabled) {
+            lastInvokedFloatingEnabled = incomingSettings.floating.enabled;
+            void invoke("set_floating_enabled", {
+              enabled: incomingSettings.floating.enabled,
+            }).catch(() => {});
+          }
+          const nextMinToTray = incomingSettings.general.close_behavior === "minimize_to_tray";
+          if (lastInvokedCloseBehavior !== nextMinToTray) {
+            lastInvokedCloseBehavior = nextMinToTray;
+            void invoke("set_close_behavior", {
+              minimizeToTray: nextMinToTray,
+            }).catch(() => {});
+          }
         }
       }
 
-      if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      if (
+        typeof window !== "undefined" &&
+        "__TAURI_INTERNALS__" in window &&
+        !isFloatingViewWindow()
+      ) {
         const effCfg = appSettings || prev.appSettings;
         const statusLabel = !prev.backendConnected
           ? "Disconnected"
           : ollama.reachable
           ? `Ready (${ollama.model})`
           : "Ollama Offline";
-        void invoke("sync_tray_state", {
-          personalityName: personality.assistant_name,
-          personalityId: personality.id,
-          statusLabel,
-          micActive: mic.active,
-          micMuted: mic.muted,
-          floatingEnabled: effCfg ? effCfg.floating.enabled : true,
-        }).catch(() => {});
+        const trayFloatingEnabled = effCfg ? effCfg.floating.enabled : true;
+        const trayKey = `${personality.assistant_name}|${personality.id}|${statusLabel}|${mic.active}|${mic.muted}|${trayFloatingEnabled}`;
+        if (trayKey !== lastInvokedTrayKey) {
+          lastInvokedTrayKey = trayKey;
+          void invoke("sync_tray_state", {
+            personalityName: personality.assistant_name,
+            personalityId: personality.id,
+            statusLabel,
+            micActive: mic.active,
+            micMuted: mic.muted,
+            floatingEnabled: trayFloatingEnabled,
+          }).catch(() => {});
+        }
       }
 
       return {

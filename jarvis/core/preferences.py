@@ -138,6 +138,11 @@ class OrbCustomizationSettings(BaseModel):
 class AISettings(BaseModel):
     active_model: str = "qwen3:8b"
     default_model: str = "qwen3:8b"
+    selection_mode: Literal["manual", "automatic"] = "manual"
+    performance_profile: Literal["fast", "balanced", "maximum_intelligence"] = "balanced"
+    vision_model: Optional[str] = None
+    embedding_model: Optional[str] = None
+    last_working_config: Optional[Dict[str, Any]] = None
     num_ctx: int = Field(default=8192, ge=1024, le=40960)
     temperature: float = Field(default=0.6, ge=0.0, le=2.0)
     top_p: float = Field(default=0.9, ge=0.05, le=1.0)
@@ -148,7 +153,7 @@ class AISettings(BaseModel):
 
 
 class VoiceAudioSettings(BaseModel):
-    tts_engine: Literal["auto", "qwen3-tts", "chatterbox", "kokoro", "macos"] = "auto"
+    tts_engine: Literal["auto", "qwen3-tts", "chatterbox", "kokoro", "macos", "windows-sapi"] = "auto"
     performance_mode: Literal["balanced", "max_quality", "low_latency", "low_memory"] = "balanced"
     expression_intensity: float = Field(default=0.55, ge=0.0, le=1.0)
     natural_expressions: bool = True
@@ -160,6 +165,7 @@ class VoiceAudioSettings(BaseModel):
     friday_speed: float = Field(default=1.0, ge=0.6, le=1.8)
     friday_volume: float = Field(default=1.0, ge=0.0, le=1.0)
     output_device: Optional[str] = None
+    auto_fallback_device: bool = False
     auto_speak_replies: bool = False
     speak_typed_replies: bool = False
     startup_greeting_text: str = Field(default="", max_length=200)
@@ -167,6 +173,7 @@ class VoiceAudioSettings(BaseModel):
 
 class MicWakeWordSettings(BaseModel):
     input_device: Optional[str] = None
+    auto_fallback_device: bool = False
     vad_threshold: float = Field(default=0.5, ge=0.1, le=0.95)
     noise_suppression: bool = True
     echo_cancellation: bool = True
@@ -213,10 +220,19 @@ class PrivacySecuritySettings(BaseModel):
     conversation_retention_days: int = Field(default=0, ge=0, le=3650)
     task_retention_days: int = Field(default=30, ge=0, le=3650)
     autonomy_mode: Literal["assisted", "intelligent", "autonomous"] = "intelligent"
+    voice_enabled: bool = True
+    camera_enabled: bool = True
+    screen_understanding_enabled: bool = True
+    browser_integration_enabled: bool = True
+    clipboard_enabled: bool = False
+    authorized_folders: List[Dict[str, str]] = Field(default_factory=list)
+    denied_prompt_acknowledged: Dict[str, str] = Field(default_factory=dict)
 
 
 class VisionSettings(BaseModel):
     default_camera: int = Field(default=0, ge=0, le=10)
+    default_display: int = Field(default=0, ge=0, le=8)
+    auto_fallback_camera: bool = False
     camera_resolution: Literal["480p", "720p", "1080p"] = "720p"
     mirror_preview: bool = True
     analysis_quality: Literal["fast", "balanced", "high"] = "balanced"
@@ -558,7 +574,9 @@ def _resolve_login_app_bundle() -> Optional[Path]:
 
 def sync_launch_at_login(enabled: bool) -> Dict[str, Any]:
     """Enable or disable macOS LaunchAgent plist for automatic login startup."""
-    if os.name != "posix":
+    import platform as _platform
+
+    if _platform.system() != "Darwin":
         return {"supported": False, "reason": "macOS LaunchAgent only"}
     plist_path = Path.home() / "Library" / "LaunchAgents" / "com.jarvis.assistant.desktop.plist"
     try:

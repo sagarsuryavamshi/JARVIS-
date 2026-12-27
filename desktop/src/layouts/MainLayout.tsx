@@ -35,6 +35,8 @@ import { isBusyOperationalState, mapOperationalToOrbState } from "../services/ta
 import { useAssistantStore } from "../stores/assistantStore";
 import { buildSkyPropsFromSettings } from "../theme/skyConfigBuilder";
 import { applyThemeToDocument } from "../theme/themeEngine";
+import { fetchDesktopPlatformDescriptor } from "../utils/platform";
+import { switchAppMode } from "../floating/floatingStore";
 
 const DashboardShell = lazy(() => import("../dashboards/DashboardShell"));
 const SettingsModal = lazy(() => import("../settings/SettingsModal"));
@@ -197,7 +199,7 @@ export function MainLayout() {
       } else if (act === "new_chat") {
         setActiveDashboard(null);
         setSettingsOpen(false);
-        void newConversation(false);
+        void backendClient.createNewConversation({ temporary: false });
       } else if (act === "memory" || act === "vision" || act === "tasks") {
         setSettingsOpen(false);
         setSidebarOpen(false);
@@ -235,14 +237,19 @@ export function MainLayout() {
       unlistenTrans?.();
       unlistenWake?.();
     };
-  }, [setSidebarOpen, setSettingsOpen, setActiveDashboard, newConversation]);
+  }, [setSidebarOpen, setSettingsOpen, setActiveDashboard]);
 
-  // Persist last active mode for Startup Mode = "Remember Previous Mode"
+  // Persist last active mode for Startup Mode = "Remember Previous Mode" (deferred so window switch stays instant)
   useEffect(() => {
-    const curStored = useAssistantStore.getState().appSettings?.general.last_app_mode;
-    if (curStored && curStored !== appMode && useAssistantStore.getState().backendConnected) {
-      void backendClient.patchFullSettings({ general: { last_app_mode: appMode } }).catch(() => {});
+    const gen = useAssistantStore.getState().appSettings?.general;
+    if (!gen || gen.startup_mode !== "remember" || gen.last_app_mode === appMode) {
+      return;
     }
+    if (!useAssistantStore.getState().backendConnected) return;
+    const tid = window.setTimeout(() => {
+      void backendClient.patchFullSettings({ general: { last_app_mode: appMode } }).catch(() => {});
+    }, 650);
+    return () => window.clearTimeout(tid);
   }, [appMode]);
 
   useEffect(() => {
@@ -252,7 +259,12 @@ export function MainLayout() {
     }
   }, [appMode]);
 
-  // Global keyboard shortcuts (Cmd+K search, Cmd+N new chat, Escape overlays/stop)
+  // Fetch platform UI capabilities once at startup (macOS vs Windows vs Linux X11/Wayland)
+  useEffect(() => {
+    void fetchDesktopPlatformDescriptor();
+  }, []);
+
+  // Global keyboard shortcuts (Cmd/Ctrl+K search, Cmd/Ctrl+N new chat, Cmd/Ctrl+Shift+J float, Cmd/Ctrl+O orb/chat, Escape)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
@@ -266,6 +278,20 @@ export function MainLayout() {
         e.preventDefault();
         setSettingsOpen(false);
         setActiveDashboard("memory");
+        return;
+      }
+      if (mod && e.shiftKey && e.key.toLowerCase() === "j") {
+        const floatingEnabled = useAssistantStore.getState().appSettings?.floating.enabled ?? true;
+        if (floatingEnabled) {
+          e.preventDefault();
+          void switchAppMode("floating");
+        }
+        return;
+      }
+      if (mod && e.key.toLowerCase() === "o") {
+        e.preventDefault();
+        const cur = useAssistantStore.getState().interfaceMode;
+        useAssistantStore.getState().setInterfaceMode(cur === "chat" ? "immersive" : "chat");
         return;
       }
       if (mod && e.key.toLowerCase() === "k") {
@@ -387,7 +413,7 @@ export function MainLayout() {
         if (e.currentTarget === e.target) setDraggingFiles(false);
       }}
       onDrop={(e) => void handleDrop(e)}
-      className={`relative isolate flex flex-row h-screen w-screen bg-[#03050a] text-white overflow-hidden transition-all duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] ${desktopTransitionCls}`}
+      className={`relative isolate flex flex-row h-screen w-screen bg-[#03050a] text-white overflow-hidden transition-[transform,opacity] duration-75 ease-[cubic-bezier(0.22,1,0.36,1)] ${desktopTransitionCls}`}
     >
       {brandSplashVisible && (
         <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-transparent transition-opacity duration-500">

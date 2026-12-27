@@ -849,6 +849,26 @@ class SQLiteMemoryStore:
             "summaries": sum_count,
         }
 
+    def inspect_embedding_index(self) -> Dict[str, Any]:
+        """Inspect distinct stored embedding models and vector dimensions without modifying memories."""
+        if not self.db_path.exists():
+            return {"total_vectors": 0, "models": []}
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT model, dim, COUNT(*) AS cnt FROM memory_embeddings GROUP BY model, dim"
+                ).fetchall()
+                total = sum(int(r["cnt"]) for r in rows)
+                return {
+                    "total_vectors": total,
+                    "models": [
+                        {"model": str(r["model"]), "dim": int(r["dim"]), "count": int(r["cnt"])}
+                        for r in rows
+                    ],
+                }
+        except Exception:
+            return {"total_vectors": 0, "models": []}
+
     async def export_json(self, output_path: str) -> Path:
         memories = await self.list_memories(include_superseded=True, limit=10000)
         projects = await self.list_projects(limit=500)

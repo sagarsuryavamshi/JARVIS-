@@ -30,6 +30,7 @@ import {
   type OrbSizePreset,
 } from "./floatingStore";
 import { QuickChatPanel, type QuickChatSubView } from "./QuickChatPanel";
+import { fetchDesktopPlatformDescriptor } from "../utils/platform";
 
 interface MonitorRect {
   name: string;
@@ -58,6 +59,25 @@ const DEFAULT_MONITOR: MonitorRect = {
   scale_factor: 2,
   is_primary: true,
 };
+
+function monitorsEqual(a: MonitorRect[], b: MonitorRect[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.name !== y.name ||
+      x.x !== y.x ||
+      x.y !== y.y ||
+      x.width !== y.width ||
+      x.height !== y.height ||
+      x.is_primary !== y.is_primary
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function pickMonitor(monitors: MonitorRect[], px: number, py: number): MonitorRect {
   if (!monitors.length) return DEFAULT_MONITOR;
@@ -90,7 +110,7 @@ export function FloatingApp() {
   const { connected } = useBackend();
   const { personality, switchPersonality } = usePersonality();
   const { mic, subscribeAudioLevels, toggleMic } = useAudioState();
-  const { messages, activeTask, isStreaming, newConversation } = useConversation();
+  const { messages, activeTask, isStreaming } = useConversation();
   const windowVisible = useWindowVisibility();
   const previewSettings = useAssistantStore((s) => s.previewSettings);
   const appSettings = useAssistantStore((s) => s.appSettings);
@@ -105,37 +125,37 @@ export function FloatingApp() {
   const [hovered, setHovered] = useState(false);
   const [monitors, setMonitors] = useState<MonitorRect[]>([DEFAULT_MONITOR]);
   const [transitionClass, setTransitionClass] = useState<string>("scale-100 opacity-100");
-  const [formingIntro, setFormingIntro] = useState(false);
-  const [replayKey, setReplayKey] = useState(0);
+  const [pulseKey, setPulseKey] = useState(0);
+  const [transparencySupported, setTransparencySupported] = useState(true);
   const [bubble, setBubble] = useState<{ id: string; speaker: string; text: string } | null>(
     null
   );
 
+  useEffect(() => {
+    void fetchDesktopPlatformDescriptor().then((desc) => {
+      setTransparencySupported(desc.transparency_supported);
+    });
+  }, []);
+
   const lastSeenAssistantMsgIdRef = useRef<string | null>(null);
   const prevBusyRef = useRef<boolean>(false);
-  const formingTimerRef = useRef<number | null>(null);
   const lastDustStartAtRef = useRef<number>(0);
   const prevAppModeRef = useRef<string>(appMode);
+  const lastSentFrameRef = useRef<string>("");
 
   const orbDiameter = ORB_SIZE_PX[prefs.orbSize] || 96;
   const orbBoxSize = Math.round(orbDiameter * 1.48);
 
-  const triggerDustFormation = useCallback(() => {
+  const triggerOrbArrival = useCallback(() => {
     const now = Date.now();
-    if (now - lastDustStartAtRef.current < 160) return;
+    if (now - lastDustStartAtRef.current < 140) return;
     lastDustStartAtRef.current = now;
-    if (formingTimerRef.current !== null) {
-      window.clearTimeout(formingTimerRef.current);
-      formingTimerRef.current = null;
-    }
+    setPulseKey((k) => k + 1);
     setTransitionClass("scale-100 opacity-100");
-    setFormingIntro(true);
-    setReplayKey((k) => k + 1);
-    formingTimerRef.current = window.setTimeout(() => {
-      formingTimerRef.current = null;
-      setFormingIntro(false);
-    }, 1500);
   }, []);
+
+  const triggerOrbArrivalRef = useRef(triggerOrbArrival);
+  triggerOrbArrivalRef.current = triggerOrbArrival;
 
   useLayoutEffect(() => {
     if (orbAnchorRef.current) setStageMounted(true);
@@ -145,31 +165,14 @@ export function FloatingApp() {
     const prev = prevAppModeRef.current;
     prevAppModeRef.current = appMode;
     if (appMode === "floating" && prev !== "floating") {
-      triggerDustFormation();
-    } else if (appMode !== "floating") {
-      if (formingTimerRef.current !== null) {
-        window.clearTimeout(formingTimerRef.current);
-        formingTimerRef.current = null;
-      }
-      setFormingIntro(false);
+      triggerOrbArrival();
     }
-  }, [appMode, triggerDustFormation]);
+  }, [appMode, triggerOrbArrival]);
 
-  // Init cross-window sync + monitor tracking
+  // One-time cross-window event sync (never tear down / re-subscribe on renders or state changes)
   useEffect(() => {
     initFloatingStoreSync();
     if (!isTauriEnv()) return;
-
-    const refreshMonitors = () => {
-      void invoke<MonitorRect[]>("get_floating_monitors")
-        .then((list) => {
-          if (Array.isArray(list) && list.length > 0) setMonitors(list);
-        })
-        .catch(() => {});
-    };
-    refreshMonitors();
-    const monTimer =
-      appMode === "floating" ? window.setInterval(refreshMonitors, 10000) : null;
 
     let unlistenNav: (() => void) | undefined;
     let unlistenBlur: (() => void) | undefined;
@@ -183,9 +186,12 @@ export function FloatingApp() {
     }>("sync-theme-preview", (ev) => {
       const p = ev.payload;
       if (!p) return;
+      const store = useAssistantStore.getState();
       if (p.theme) {
         const resolved = applyThemeToDocument(p.theme);
-        setResolvedTheme(resolved);
+        if (store.resolvedTheme !== resolved) {
+          store.setResolvedTheme(resolved);
+        }
       }
       if (p.settings !== undefined) {
         useAssistantStore.setState({
@@ -205,7 +211,7 @@ export function FloatingApp() {
       setContextMenuOpen(false);
       setBubble(null);
       if (act === "new_chat") {
-        void newConversation(false, { switchToChatMode: false });
+        void backendClient.createNewConversation({ temporary: false, switchToChatMode: false });
         setSubView("chat");
         setQuickChatOpen(true);
         setFocusTrigger((n) => n + 1);
@@ -242,31 +248,44 @@ export function FloatingApp() {
     void listen<string>("mode-transition", (ev) => {
       const kind = ev.payload;
       if (kind === "desktop-to-floating" || kind === "background-to-floating") {
-        triggerDustFormation();
+        triggerOrbArrivalRef.current();
       } else if (kind === "floating-to-background" || kind === "floating-to-desktop") {
-        if (formingTimerRef.current !== null) {
-          window.clearTimeout(formingTimerRef.current);
-          formingTimerRef.current = null;
-        }
-        setFormingIntro(false);
         setQuickChatOpen(false);
         setContextMenuOpen(false);
         setBubble(null);
-        setTransitionClass("scale-75 opacity-0");
       }
     }).then((fn) => {
       unlistenTrans = fn;
     });
 
     return () => {
-      if (monTimer !== null) window.clearInterval(monTimer);
       window.removeEventListener("focus", onWindowFocus);
       unlistenNav?.();
       unlistenBlur?.();
       unlistenTrans?.();
       unlistenTheme?.();
     };
-  }, [appMode, newConversation, setResolvedTheme, triggerDustFormation]);
+  }, []);
+
+  // Query display geometry once at startup and poll only while visible in floating mode
+  useEffect(() => {
+    if (!isTauriEnv()) return;
+    const refreshMonitors = () => {
+      void invoke<MonitorRect[]>("get_floating_monitors")
+        .then((list) => {
+          if (Array.isArray(list) && list.length > 0) {
+            setMonitors((prev) => (monitorsEqual(prev, list) ? prev : list));
+          }
+        })
+        .catch(() => {});
+    };
+    refreshMonitors();
+    if (appMode !== "floating") return;
+    const monTimer = window.setInterval(refreshMonitors, 10000);
+    return () => {
+      window.clearInterval(monTimer);
+    };
+  }, [appMode]);
 
   // Follow OS appearance changes in floating window when theme === "system"
   useEffect(() => {
@@ -351,11 +370,6 @@ export function FloatingApp() {
     } else if (bubble && prefs.responseBubblesEnabled) {
       extraW = 302;
       panelH = Math.max(orbBoxSize, 136);
-    } else if (formingIntro) {
-      const avail = Math.min(activeMonitor.width, activeMonitor.height) - orbBoxSize - prefs.screenMargin * 2 - 20;
-      const formExtra = Math.min(128, Math.max(0, Math.floor(avail)));
-      extraW = formExtra;
-      panelH = orbBoxSize + formExtra;
     }
 
     const winW = orbBoxSize + extraW;
@@ -380,16 +394,19 @@ export function FloatingApp() {
     activeMonitor,
     contextMenuOpen,
     quickChatOpen,
-    formingIntro,
     bubble,
     prefs.responseBubblesEnabled,
     prefs.screenMargin,
     appSettings?.floating.quick_chat_scale,
   ]);
 
-  // Synchronize native Tauri window frame around the anchored orb
+  // Keep native Tauri window frame pre-aligned and deduplicated so showing the orb takes zero resize passes
   useLayoutEffect(() => {
-    if (!isTauriEnv() || appMode !== "floating") return;
+    if (!isTauriEnv()) return;
+    const snapEdges = !placement.focusable && !bubble && prefs.edgeSnap;
+    const frameKey = `${placement.winX}:${placement.winY}:${placement.winW}:${placement.winH}:${placement.focusable}:${prefs.alwaysOnTop}:${prefs.screenMargin}:${snapEdges}`;
+    if (lastSentFrameRef.current === frameKey) return;
+    lastSentFrameRef.current = frameKey;
     void invoke("set_floating_frame", {
       x: placement.winX,
       y: placement.winY,
@@ -398,16 +415,14 @@ export function FloatingApp() {
       focusable: placement.focusable,
       alwaysOnTop: prefs.alwaysOnTop,
       margin: prefs.screenMargin,
-      snapEdges: !placement.focusable && !bubble && !formingIntro && prefs.edgeSnap,
+      snapEdges,
     }).catch(() => {});
   }, [
-    appMode,
     placement.winX,
     placement.winY,
     placement.winW,
     placement.winH,
     placement.focusable,
-    formingIntro,
     bubble,
     prefs.alwaysOnTop,
     prefs.screenMargin,
@@ -581,7 +596,7 @@ export function FloatingApp() {
       alwaysOnTop={prefs.alwaysOnTop}
       onOpenFullApp={() => void switchAppMode("desktop")}
       onNewChat={() => {
-        void newConversation(false, { switchToChatMode: false });
+        void backendClient.createNewConversation({ temporary: false, switchToChatMode: false });
         setSubView("chat");
         setQuickChatOpen(true);
         setFocusTrigger((n) => n + 1);
@@ -666,7 +681,11 @@ export function FloatingApp() {
       onClick={() => {
         if (contextMenuOpen) setContextMenuOpen(false);
       }}
-      className={`relative w-screen h-screen bg-transparent overflow-hidden flex ${
+      className={`relative w-screen h-screen ${
+        transparencySupported
+          ? "bg-transparent"
+          : "bg-[#090c14]/95 rounded-2xl border border-white/15 shadow-2xl"
+      } overflow-hidden flex ${
         placement.expandLeft ? "flex-row justify-end" : "flex-row-reverse justify-end"
       } ${placement.expandUp ? "items-end" : "items-start"} gap-3 select-none`}
     >
@@ -681,13 +700,13 @@ export function FloatingApp() {
           progress={skyExecuting ? taskProgress : null}
           visible={shouldRenderSky}
           stars={false}
-          transparent={true}
+          transparent={transparencySupported}
           reduced={reducedProp}
           orbColors={skyCustom.orbColors}
           animConfig={skyCustom.animConfig}
           subscribeLevels={subscribeAudioLevels}
-          replayKey={replayKey}
-          layoutKey={orbBoxSize + (formingIntro ? 1000 : 0)}
+          pulseKey={pulseKey}
+          layoutKey={orbBoxSize}
         />
       )}
 
@@ -712,7 +731,7 @@ export function FloatingApp() {
           height: orbBoxSize,
           opacity: orbOpacity,
         }}
-        className={`relative z-10 shrink-0 cursor-pointer transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${transitionClass} ${
+        className={`relative z-10 shrink-0 cursor-pointer transition-transform duration-100 ease-[cubic-bezier(0.22,1,0.36,1)] ${transitionClass} ${
           isVoiceOrBusy ? "scale-[1.06]" : hovered ? "scale-[1.03]" : "scale-100"
         }`}
       >

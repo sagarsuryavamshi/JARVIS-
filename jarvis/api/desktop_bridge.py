@@ -1574,6 +1574,8 @@ class DesktopBridge:
                         att_metas, att_context, att_warnings = await self.engine.attachments.build_prompt_context(
                             attachment_ids,
                             user_query=effective_prompt,
+                            context_manager=self.engine.context_manager,
+                            conversation_id=session_id,
                         )
                         if att_warnings:
                             await self.broadcast(

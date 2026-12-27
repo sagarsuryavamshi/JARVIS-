@@ -330,8 +330,17 @@ class BrowserManager:
         except Exception as exc:
             self._last_error = str(exc)
 
-        chrome_app = Path("/Applications/Google Chrome.app").exists()
-        pw_cache = Path.home() / "Library" / "Caches" / "ms-playwright"
+        import platform as _plat
+
+        sys_name = _plat.system()
+        chrome_app = Path("/Applications/Google Chrome.app").exists() if sys_name == "Darwin" else False
+        if sys_name == "Darwin":
+            pw_cache = Path.home() / "Library" / "Caches" / "ms-playwright"
+        elif sys_name == "Windows":
+            local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+            pw_cache = Path(local_app) / "ms-playwright"
+        else:
+            pw_cache = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "ms-playwright"
         chromium_cached = pw_cache.is_dir() and any(
             p.name.startswith("chromium") for p in pw_cache.iterdir()
         )

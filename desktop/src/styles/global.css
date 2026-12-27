@@ -12,7 +12,7 @@
   --j-text-muted: #a3a3a3;
   background-color: var(--j-bg);
   color: var(--j-text);
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", system-ui, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", "Ubuntu", "Noto Sans", "Liberation Sans", system-ui, sans-serif;
 }
 
 html,

@@ -39,8 +39,9 @@ class ResponsePlan:
 def choose_response(
     message: str, *, model: str, address: str, enabled: bool,
     override: bool | None, agent: bool, has_attachment: bool = False,
+    performance_profile: str = "balanced",
 ) -> ResponsePlan:
-    """An explicit API setting wins. None preserves the client's configured default."""
+    """An explicit API setting wins. Fast mode skips unnecessary think overhead while keeping deep paths smart."""
     if not enabled or override is not None:
         return ResponsePlan(override)
     normalized = " ".join(message.casefold().split()).strip(" .,!?।…")
@@ -51,8 +52,11 @@ def choose_response(
             return ResponsePlan(False, f"{greeting}, {address}." if address else f"{greeting}.")
     if model.split(":")[0].split("/")[-1].lower() != "qwen3":
         return ResponsePlan(None)
-    if agent:
-        return ResponsePlan(True)
     if normalized.startswith(("what is ", "what does ", "define ")) and len(normalized.split()) <= 6:
         return ResponsePlan(False)
-    return ResponsePlan(bool(_DEEP.search(normalized)))
+    is_deep = bool(_DEEP.search(normalized))
+    if performance_profile == "fast" and not agent:
+        return ResponsePlan(False)
+    if agent:
+        return ResponsePlan(True)
+    return ResponsePlan(is_deep)

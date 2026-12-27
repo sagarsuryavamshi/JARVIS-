@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import platform as _platform
 import plistlib
 import subprocess
 import sys
@@ -81,6 +82,8 @@ def _run_launchctl(*args: str) -> subprocess.CompletedProcess:
 
 def launchctl_start() -> str:
     """Load and start the LaunchAgent."""
+    if _platform.system() != "Darwin":
+        return "LaunchAgent management is supported on macOS only."
     plist_file = get_plist_path()
     if not plist_file.exists():
         install_launch_agent()
@@ -94,6 +97,8 @@ def launchctl_start() -> str:
 
 def launchctl_stop() -> str:
     """Stop and unload the LaunchAgent."""
+    if _platform.system() != "Darwin":
+        return "LaunchAgent management is supported on macOS only."
     plist_file = get_plist_path()
     uid = os.getuid()
     res = _run_launchctl("bootout", f"gui/{uid}/{LAUNCH_AGENT_LABEL}")
@@ -110,6 +115,14 @@ def launchctl_restart() -> str:
 
 def launchctl_status() -> Dict[str, Any]:
     """Return LaunchAgent installation and running status."""
+    if _platform.system() != "Darwin":
+        return {
+            "label": LAUNCH_AGENT_LABEL,
+            "supported": False,
+            "installed": False,
+            "plist_path": str(get_plist_path()),
+            "running": False,
+        }
     plist_file = get_plist_path()
     uid = os.getuid()
     res = _run_launchctl("print", f"gui/{uid}/{LAUNCH_AGENT_LABEL}")

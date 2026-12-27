@@ -50,8 +50,23 @@ ResolutionKind = Literal[
     "correction",
     "repeat_operation",
     "task_continuation",
+    "visual_followup",
+    "visual_refresh",
     "clarification_needed",
 ]
+
+
+class VisualContextSnapshot(BaseModel):
+    """Bounded conversation-scoped visual summary (never stores raw frames or cross-chat data)."""
+
+    source: str
+    app_name: str = ""
+    window_title: str = ""
+    summary: str = ""
+    ocr_text: str = ""
+    errors_detected: List[str] = Field(default_factory=list)
+    route_used: str = "ocr"
+    captured_at: str = Field(default_factory=_utc_now_iso)
 
 
 class TrackedEntity(BaseModel):
@@ -131,6 +146,7 @@ class ConversationContextState(BaseModel):
     entities: List[TrackedEntity] = Field(default_factory=list)
     latest_options: List[OptionItem] = Field(default_factory=list)
     pending_clarification_candidates: List[TrackedEntity] = Field(default_factory=list)
+    visual_context: Optional[VisualContextSnapshot] = None
     updated_at: float = Field(default_factory=time.time)
 
     def upsert_entity(self, entity: TrackedEntity, *, max_entities: int = 40) -> TrackedEntity:
@@ -298,6 +314,19 @@ _GENERIC_PRONOUN_RE = re.compile(
     r"\b(?:it|this|that|those|them|the\s+previous\s+one|the\s+same\s+thing|isko|usko|woh\s+wala|pichla\s+wala)\b",
     re.IGNORECASE,
 )
+_VISUAL_REFRESH_RE = re.compile(
+    r"\b(?:check\s+(?:my\s+)?screen\s+again|refresh\s+(?:the\s+)?(?:screen|screenshot)|"
+    r"look\s+at\s+(?:my\s+)?screen\s+again|recapture\s+(?:my\s+)?screen|"
+    r"phir\s+se\s+screen\s+(?:dekho|check\s+karo))\b",
+    re.IGNORECASE,
+)
+_VISUAL_FOLLOWUP_RE = re.compile(
+    r"\b(?:the\s+(?:first|second|third|last|next)\s+(?:error|line|warning|message|point|question)|"
+    r"this\s+(?:screenshot|error|warning|diagram|graph)|that\s+(?:screenshot|error|warning|code)|"
+    r"(?:corrected|fixed)\s+code|fix\s+(?:this|that)\s+error|"
+    r"is\s+(?:screenshot|error|code)\s+(?:ka|ko|mein))\b",
+    re.IGNORECASE,
+)
 
 
 def is_fast_greeting(text: str) -> bool:
@@ -363,6 +392,33 @@ class ConversationContextManager:
         self.authorized_roots = authorized_roots or []
         self._task_lookup = task_lookup
         self._states: OrderedDict[str, ConversationContextState] = OrderedDict()
+
+    def record_visual_observation(
+        self,
+        conversation_id: str,
+        *,
+        source: str,
+        summary: str,
+        ocr_text: str = "",
+        errors_detected: Optional[Sequence[str]] = None,
+        app_name: str = "",
+        window_title: str = "",
+        route_used: str = "ocr",
+    ) -> ConversationContextState:
+        """Store bounded textual metadata for the latest visual inspection strictly inside this conversation."""
+        st = self.get_state(conversation_id, create=True)
+        assert st is not None
+        st.visual_context = VisualContextSnapshot(
+            source=source,
+            app_name=app_name,
+            window_title=window_title,
+            summary=(summary or "")[:1600],
+            ocr_text=(ocr_text or "")[:2000],
+            errors_detected=[str(e)[:200] for e in (errors_detected or [])[:8]],
+            route_used=route_used,
+        )
+        st.updated_at = time.time()
+        return st
 
     def get_state(self, conversation_id: str, *, create: bool = True) -> Optional[ConversationContextState]:
         cid = (conversation_id or "desktop").strip()
@@ -671,6 +727,36 @@ class ConversationContextManager:
                 rewritten_text=cleaned,
                 resolution_kind="clarification_needed",
                 clarification_question=f"Which document would you like me to focus on: {', '.join(names)}?",
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            )
+
+        # 0b. Explicit request for fresh screen recapture
+        if _VISUAL_REFRESH_RE.search(cleaned):
+            return ReferenceResolution(
+                resolved=True,
+                rewritten_text=cleaned,
+                resolution_kind="visual_refresh",
+                context_note="[FRESH SCREEN CAPTURE REQUESTED]: Obtain a new authorized screen capture instead of reusing an earlier screenshot.",
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            )
+
+        # 0c. Follow-up question about the current conversation's captured screenshot/image
+        if _VISUAL_FOLLOWUP_RE.search(cleaned) and st.visual_context is not None:
+            vc = st.visual_context
+            err_lines = "\n".join(f"{i+1}. {e}" for i, e in enumerate(vc.errors_detected)) if vc.errors_detected else ""
+            vc_note = (
+                f"[HISTORICAL VISUAL CONTEXT FROM {vc.captured_at} ({vc.source}) — "
+                f"NOT guaranteed to represent the live screen unless recaptured]:\n"
+                f"Window: {vc.app_name or 'N/A'} — {vc.window_title or 'N/A'}\n"
+                f"Summary: {vc.summary[:900]}\n"
+                + (f"Errors detected:\n{err_lines}\n" if err_lines else "")
+                + (f"OCR excerpt:\n{vc.ocr_text[:1000]}" if vc.ocr_text else "")
+            ).strip()
+            return ReferenceResolution(
+                resolved=True,
+                rewritten_text=cleaned,
+                resolution_kind="visual_followup",
+                context_note=vc_note,
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             )
 

@@ -34,6 +34,12 @@ This document tracks the open-source models and Python libraries used by J.A.R.V
 - `desktop/public/hdri/studio_dark.hdr`: Original procedural studio softbox HDRI baked via Blender 5.3.1 (CC0 / Project-authored, 100% offline local asset)
 - `desktop/public/models/JarvisCore_{high,medium,low}.glb`: Original 3D geometry generated with Blender 5.3.1 (`tools/blender/`)
 
-## Distribution Privacy Guarantee
+## Distribution Privacy & Model Redistribution Guarantee
 
-Private user data (`data/memory.db`, `data/conversations.db`, `data/attachments/`, `data/speaker_profile.json`, `data/browser_profile/`, `logs/audit.jsonl`, `.env`, `config/music_library.json`) is excluded from version control and must never be bundled into distributable installers. Every installation initializes an independent user data directory.
+Private user data (`data/memory.db`, `data/conversations.db`, `data/attachments/`, `data/speaker_profile.json`, `data/browser_profile/`, `data/desktop_settings.json`, `logs/audit.jsonl`, `.env`, `config/*.local.json`, `config/music_library.json`) is excluded from version control and must never be bundled into distributable installers. Every installation initializes an independent OS-native user data directory (`Application Support` on macOS, `%APPDATA%`/`%LOCALAPPDATA%` on Windows, XDG directories on Linux).
+
+### Third-Party Model & Runtime Redistribution Rules (Phase 13 Guidance)
+
+- **Large AI weights must NOT be bundled directly into open-source Git commits or unsigned installers without compliance review.** End users download `qwen3:8b`, `qwen3-vl:4b`, `nomic-embed-text` (via local Ollama), `whisper.cpp`, `Kokoro-82M`, `Silero VAD`, `Sherpa-ONNX`, and optional Apple Silicon MLX TTS models locally on consent during setup.
+- **OS Runtimes:** Windows requires Microsoft Edge WebView2 Evergreen Runtime (`x64`/`arm64`); Linux requires `webkit2gtk-4.1`; macOS uses system `WKWebView` plus user-granted **Microphone**, **Camera**, **Screen Recording**, **Accessibility**, and **Automation** permissions.
+- **Commercial / Attribution Checks:** Review individual model cards (`Qwen` Apache-2.0, `Whisper` MIT, `Kokoro-82M` Apache-2.0, `Chatterbox` MIT/Model Card, `RapidOCR` Apache-2.0) and platform wheels before publishing signed binaries in Phase 13.

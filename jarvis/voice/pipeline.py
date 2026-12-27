@@ -23,6 +23,8 @@ from jarvis.voice.analyzer import AudioAnalysisFrame, RealtimeAudioAnalyzer
 from jarvis.voice.audio import (
     AudioDeviceError,
     InterruptibleAudioPlayer,
+    MicrophoneDisconnectedError,
+    MicrophonePermissionError,
     MicrophoneStream,
     trim_silence,
 )
@@ -199,13 +201,16 @@ class VoicePipeline:
             model_path=self.settings.silero_vad_model_path,
             threshold=self.settings.vad_threshold,
         )
+        auto_fallback = bool(getattr(self.settings, "auto_fallback_device", False))
         self.mic = mic or MicrophoneStream(
             sample_rate=self.settings.voice_sample_rate,
             chunk_samples=self.settings.voice_chunk_samples,
             device=self.settings.mic_device,
+            auto_fallback=auto_fallback,
         )
         self.player = player or InterruptibleAudioPlayer(
             output_device=self.settings.output_device,
+            auto_fallback=auto_fallback,
         )
         self.wake_detector = wake_detector or WakeWordDetector(
             model_dir=self.settings.kws_model_dir,
@@ -258,6 +263,14 @@ class VoicePipeline:
         self._shift_interrupted = False
         self._pending_wake_switch: Optional[WakeWordMatch] = None
         self._switch_generation: int = 0
+        self._stage_latencies_ms: dict[str, float] = {}
+
+    def record_stage_latency(self, stage: str, elapsed_ms: float) -> None:
+        """Record scalar latency metrics without retaining raw audio samples."""
+        self._stage_latencies_ms[stage] = round(max(0.0, float(elapsed_ms)), 2)
+
+    def get_stage_latencies_ms(self) -> dict[str, float]:
+        return dict(self._stage_latencies_ms)
         self._active_sentence_queue: Optional[asyncio.Queue] = None
         self._active_audio_queue: Optional[thread_queue.Queue] = None
 
@@ -576,18 +589,24 @@ class VoicePipeline:
                 pass
 
     async def _speak_short(self, text: str) -> None:
-        """Speak a short greeting or acknowledgment cleanly."""
+        """Speak a short greeting or acknowledgment cleanly, falling back to text if audio output fails."""
         if not text.strip():
             return
         self.player.reset()
         self._set_state(VoiceState.SPEAKING, "Speaking...")
-        samples, sr = await asyncio.to_thread(self.tts.synthesize, text)
-        trimmed = trim_silence(samples)
-        if trimmed.size > 0:
-            self.speaker_verifier.echo_suppressor.push_playback_reference(trimmed, sr)
-            await self.player.play(trimmed, sr)
-        self.mic.flush()
-        self.vad.reset_states()
+        try:
+            t0 = time.perf_counter()
+            samples, sr = await asyncio.to_thread(self.tts.synthesize, text)
+            self.record_stage_latency("tts_short_ms", (time.perf_counter() - t0) * 1000.0)
+            trimmed = trim_silence(samples)
+            if trimmed.size > 0:
+                self.speaker_verifier.echo_suppressor.push_playback_reference(trimmed, sr)
+                await self.player.play(trimmed, sr)
+        except Exception as exc:
+            logger.warning("Short speech output unavailable (%s); continuing cleanly in text mode.", exc)
+        finally:
+            self.mic.flush()
+            self.vad.reset_states()
 
     async def _play_standby_cue(self, reason: str) -> None:
         """Emit a visible and optional audible cue when returning to standby or rejecting wake."""
@@ -604,15 +623,19 @@ class VoicePipeline:
         """Run speaker verification + overlap/echo checks off the event loop."""
         start = time.monotonic()
         result = await asyncio.to_thread(self.speaker_verifier.verify, audio, self.settings.voice_sample_rate)
+        elapsed_ms = 1000.0 * (time.monotonic() - start)
+        self.record_stage_latency("verification_ms", elapsed_ms)
         if self.settings.response_timings:
-            logger.info("voice verification_ms=%.1f", 1000 * (time.monotonic() - start))
+            logger.info("voice verification_ms=%.1f", elapsed_ms)
         return result
 
     async def _transcribe(self, audio: np.ndarray) -> str:
         start = time.monotonic()
         result = await asyncio.to_thread(self.stt.transcribe, audio, self.settings.voice_sample_rate)
+        elapsed_ms = 1000.0 * (time.monotonic() - start)
+        self.record_stage_latency("asr_ms", elapsed_ms)
         if self.settings.response_timings:
-            logger.info("voice transcription_ms=%.1f", 1000 * (time.monotonic() - start))
+            logger.info("voice transcription_ms=%.1f", elapsed_ms)
         return result
 
     async def capture_utterance(
@@ -644,8 +667,8 @@ class VoicePipeline:
         while not self._stop_requested and not self._muted:
             try:
                 frame = await self.mic.read_frame(timeout=0.25)
-            except AudioDeviceError:
-                await self._recover_microphone()
+            except AudioDeviceError as exc:
+                await self._recover_microphone(exc)
                 continue
             if frame is None:
                 if (
@@ -656,7 +679,7 @@ class VoicePipeline:
                     return None
                 continue
 
-            if (time.monotonic() - self.player.last_stopped_at) < echo_guard_s:
+            if self.player.is_playing or (time.monotonic() - self.player.last_stopped_at) < echo_guard_s:
                 continue
 
             if hasattr(self.vad, "speech_probability") and callable(getattr(self.vad, "speech_probability")):
@@ -929,15 +952,21 @@ class VoicePipeline:
                             is_first_sentence=first_sentence,
                             is_local_greeting=local_greeting,
                         )
-                    samples, sr = await self._synthesize_sentence(spoken_sentence, local_greeting)
+                    try:
+                        samples, sr = await self._synthesize_sentence(spoken_sentence, local_greeting)
+                    except Exception as exc:
+                        logger.warning("TTS synthesis failed (%s); preserving text reply without crashing.", exc)
+                        first_audio_ready.set()
+                        continue
                     trimmed = trim_silence(samples)
                     if trimmed.size == 0:
                         continue
                     self.speaker_verifier.echo_suppressor.push_playback_reference(trimmed, sr)
 
                     if first_sentence:
+                        now = time.monotonic()
+                        self.record_stage_latency("tts_first_sentence_ms", 1000.0 * (now - synth_started))
                         if self.settings.response_timings:
-                            now = time.monotonic()
                             logger.info("voice first_tts_ms=%.1f audio_ready_ms=%.1f",
                                         1000 * (now - synth_started), 1000 * (now - started))
                         first_audio_ready.set()
@@ -981,6 +1010,9 @@ class VoicePipeline:
                 )
                 if not completed:
                     interrupted = True
+            except Exception as exc:
+                logger.warning("Audio output playback failed (%s); falling back to text-only reply.", exc)
+                interrupted = False
             finally:
                 if not monitor_task.done():
                     monitor_task.cancel()
@@ -1118,8 +1150,8 @@ class VoicePipeline:
 
             try:
                 frame = await self.mic.read_frame(timeout=0.25)
-            except AudioDeviceError:
-                await self._recover_microphone()
+            except AudioDeviceError as exc:
+                await self._recover_microphone(exc)
                 continue
 
             if frame is None:
@@ -1209,20 +1241,51 @@ class VoicePipeline:
 
         return None
 
-    async def _recover_microphone(self) -> None:
-        """Recover microphone stream cleanly after device change or macOS sleep/wake."""
+    async def _recover_microphone(self, error: Optional[Exception] = None) -> None:
+        """Bounded recovery for transient device drops; exits cleanly when device/permission stays unavailable."""
+        if isinstance(error, MicrophonePermissionError):
+            self._set_state(VoiceState.ERROR, str(error))
+            raise error
+
         self._set_state(VoiceState.ERROR, "Audio device interrupted; attempting recovery...")
         await self.mic.stop()
-        for attempt in range(1, 6):
+        last_exc: Optional[Exception] = error
+        for attempt, delay_s in enumerate((0.25, 0.5, 1.0), start=1):
             if self._stop_requested:
                 return
-            await asyncio.sleep(min(5.0, float(attempt)))
+            await asyncio.sleep(delay_s)
             try:
                 await self.mic.start()
-                self._set_state(VoiceState.STANDBY, "Audio recovered; standby active.")
+                notice = getattr(self.mic, "last_selection_notice", None)
+                self._set_state(VoiceState.STANDBY, notice or "Audio recovered; standby active.")
                 return
-            except AudioDeviceError as exc:
-                logger.warning("Mic recovery attempt %d failed: %s", attempt, exc)
+            except MicrophonePermissionError as exc:
+                self._set_state(VoiceState.ERROR, str(exc))
+                raise
+            except (MicrophoneDisconnectedError, AudioDeviceError) as exc:
+                last_exc = exc
+                logger.warning("Mic recovery attempt %d/3 failed: %s", attempt, exc)
+
+        msg = str(last_exc) if last_exc else "Microphone disconnected or unavailable."
+        self._set_state(VoiceState.ERROR, msg)
+        raise MicrophoneDisconnectedError(msg)
+
+    async def shutdown_resources(self) -> None:
+        """Release microphone, playback, wake detector, and TTS memory when voice mode is disabled."""
+        self._stop_requested = True
+        await self.mic.stop()
+        self.player.stop()
+        self._reset_audio_levels()
+        try:
+            self.wake_detector.close()
+        except Exception:
+            pass
+        release_fn = getattr(self.tts, "release_memory", None)
+        if callable(release_fn):
+            try:
+                release_fn()
+            except Exception:
+                pass
 
     def _ensure_voice_session_context(self, session) -> None:
         if "system_context" not in session.metadata:

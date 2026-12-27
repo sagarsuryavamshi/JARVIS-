@@ -37,6 +37,8 @@ export interface AssistantSkyProps {
   subscribeLevels?: (update: MeterCallback) => () => void
   /** Increment only to explicitly replay the launch. */
   replayKey?: number
+  /** Increment to trigger an instantaneous arrival pulse without resetting opacity to 0. */
+  pulseKey?: number
   /** Increment when the anchor moves without resizing. */
   layoutKey?: number
 }
@@ -46,11 +48,12 @@ export interface AssistantSkyProps {
 export function AssistantSky(props: AssistantSkyProps) {
   const {
     anchor, personality, state, docked = false, executing = false, progress = null, visible = true, stars = true,
-    transparent = false, reduced, orbColors, starlight, animConfig, subscribeLevels, replayKey = 0, layoutKey = 0
+    transparent = false, reduced, orbColors, starlight, animConfig, subscribeLevels, replayKey = 0, pulseKey = 0, layoutKey = 0
   } = props
   const host = useRef<HTMLDivElement>(null)
   const view = useRef<OrbController | null>(null)
   const replay = useRef(replayKey)
+  const pulse = useRef(pulseKey)
   const initial = useRef({
     personality,
     state,
@@ -105,6 +108,9 @@ export function AssistantSky(props: AssistantSkyProps) {
   useLayoutEffect(() => {
     if (replay.current !== replayKey) { replay.current = replayKey; view.current?.replay() }
   }, [replayKey])
+  useLayoutEffect(() => {
+    if (pulse.current !== pulseKey) { pulse.current = pulseKey; view.current?.pulse() }
+  }, [pulseKey])
   useLayoutEffect(() => { view.current?.resize() }, [layoutKey])
   return <div aria-hidden="true" ref={host}
     style={{ position: 'absolute', inset: 0, pointerEvents: 'none', overflow: 'hidden', zIndex: 0 }} />

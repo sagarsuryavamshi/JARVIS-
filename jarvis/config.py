@@ -61,7 +61,7 @@ class Settings(BaseSettings):
     whisper_models_dir: str = "models/whisper"
     whisper_threads: int = Field(default=4, ge=1, le=16)
     whisper_initial_prompt: str = (
-        "JARVIS, FRIDAY, Hey Jarvis, Hey Friday, Sagar, macOS, Bluetooth, Wi-Fi, "
+        "JARVIS, FRIDAY, Hey Jarvis, Hey Friday, Bluetooth, Wi-Fi, "
         "Spotify, Google Chrome, YouTube, chalu karo, band karo."
     )
 
@@ -93,6 +93,7 @@ class Settings(BaseSettings):
     voice_chunk_samples: int = Field(default=512)
     mic_device: Optional[Union[int, str]] = None
     output_device: Optional[Union[int, str]] = None
+    auto_fallback_device: bool = False
 
     allow_interruption: bool = True
     enable_shift_interrupt: bool = True

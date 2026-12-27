@@ -4,11 +4,13 @@ import {
   Brain,
   Eye,
   MessageSquare,
+  Minus,
   Orbit,
   PanelLeft,
   PanelLeftClose,
   PictureInPicture2,
   Settings,
+  Square,
   X,
 } from "lucide-react";
 import { isTauriEnv, switchAppMode } from "../floating/floatingStore";
@@ -19,6 +21,7 @@ import {
   usePersonality,
 } from "../hooks/useAssistant";
 import { useAssistantStore } from "../stores/assistantStore";
+import { isMacOSClient } from "../utils/platform";
 
 export function TopBar() {
   const { personality, personalities, switchPersonality } = usePersonality();
@@ -39,6 +42,9 @@ export function TopBar() {
   const floatingEnabled = useAssistantStore((s) => s.appSettings?.floating.enabled ?? true);
 
   const isFriday = personality.id.toLowerCase() === "friday";
+  const isMac = isMacOSClient();
+  const modLabel = isMac ? "⌘" : "Ctrl+";
+  const altLabel = isMac ? "⌥" : "Alt+";
 
   const handleCyclePersonality = () => {
     if (!connected || personalities.length < 2) return;
@@ -75,7 +81,7 @@ export function TopBar() {
         <button
           type="button"
           aria-label={sidebarOpen ? "Close sidebar" : "Open sidebar"}
-          title={sidebarOpen ? "Hide sidebar (Cmd+K)" : "Open sidebar (Cmd+K)"}
+          title={sidebarOpen ? `Hide sidebar (${modLabel}K)` : `Open sidebar (${modLabel}K)`}
           onClick={() => {
             setSidebarOpen(!sidebarOpen);
             setSettingsOpen(false);
@@ -174,7 +180,7 @@ export function TopBar() {
           disabled={!floatingEnabled}
           title={
             floatingEnabled
-              ? "Switch to Floating Assistant (⌥J)"
+              ? `Switch to Floating Assistant (${altLabel}J)`
               : "Floating Assistant is disabled in Settings"
           }
           aria-label="Switch to floating assistant"
@@ -193,7 +199,7 @@ export function TopBar() {
         <button
           type="button"
           aria-label="Settings"
-          title="Settings (⌘,)"
+          title={`Settings (${modLabel},)`}
           onClick={() => {
             setSettingsOpen(!settingsOpen);
             setSidebarOpen(false);
@@ -202,6 +208,47 @@ export function TopBar() {
         >
           {settingsOpen ? <X size={18} /> : <Settings size={18} />}
         </button>
+
+        {!isMac && (
+          <div
+            data-no-drag="true"
+            className="ml-1.5 pl-1.5 border-l border-white/10 flex items-center gap-0.5"
+          >
+            <button
+              type="button"
+              aria-label="Minimize window"
+              title="Minimize"
+              onClick={() => {
+                if (isTauriEnv()) void getCurrentWindow().minimize().catch(() => {});
+              }}
+              className="p-2 rounded-lg text-neutral-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+            >
+              <Minus size={14} />
+            </button>
+            <button
+              type="button"
+              aria-label="Maximize or restore window"
+              title="Maximize / Restore"
+              onClick={() => {
+                if (isTauriEnv()) void getCurrentWindow().toggleMaximize().catch(() => {});
+              }}
+              className="p-2 rounded-lg text-neutral-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+            >
+              <Square size={12} />
+            </button>
+            <button
+              type="button"
+              aria-label="Close window"
+              title="Close"
+              onClick={() => {
+                if (isTauriEnv()) void getCurrentWindow().close().catch(() => {});
+              }}
+              className="p-2 rounded-lg text-neutral-400 hover:text-white hover:bg-rose-500/80 transition-colors cursor-pointer"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
       </div>
     </header>
   );

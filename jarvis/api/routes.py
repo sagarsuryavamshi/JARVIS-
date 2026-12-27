@@ -713,14 +713,170 @@ async def list_tasks(engine: JarvisEngine = Depends(get_engine)) -> List[dict]:
 
 
 @router.get("/system/hardware", tags=["system"])
-async def system_hardware() -> dict:
-    """Return detected hardware capabilities and recommended local model settings."""
+async def system_hardware(
+    refresh: bool = False,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Return sanitized unified hardware intelligence + backwards-compatible host summary."""
     from dataclasses import asdict
-    from jarvis.platform import detect_hardware_profile, get_platform_adapter
+    from jarvis.platform import (
+        detect_hardware_profile,
+        get_capability_registry,
+        get_hardware_service,
+        get_platform_adapter,
+    )
 
     hw = asdict(detect_hardware_profile())
-    hw["native_automation_supported"] = get_platform_adapter().supports_native_automation()
+    adapter = get_platform_adapter()
+    hw["native_automation_supported"] = adapter.supports_native_automation()
+    cap_reg = get_capability_registry()
+    hw["capabilities"] = {k: v.state.value for k, v in cap_reg.list_all().items()}
+    unified = await get_hardware_service().get_profile(
+        force_refresh=refresh,
+        ollama_client=engine.ollama,
+        settings=engine.settings,
+    )
+    hw["hardware_intelligence"] = unified.to_dict()
     return hw
+
+
+@router.get("/system/models/recommend", tags=["system"])
+async def recommend_system_models(
+    refresh: bool = False,
+    mode: Optional[str] = None,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Return hardware-aware AI model catalog, compatibility, memory budget, and setup preparation."""
+    return await engine.get_model_recommendations(force_refresh=refresh, performance_mode=mode)
+
+
+@router.post("/system/models/apply", tags=["system"])
+async def apply_system_model_configuration(
+    request: Request,
+    payload: Dict[str, Any] = Body(...),
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Validate, snapshot, apply, and verify AI model configuration with automatic rollback."""
+    _require_desktop_token(request)
+    from jarvis.api.desktop_bridge import DesktopEnvelope
+
+    res = await engine.apply_model_configuration(payload)
+    bridge = getattr(request.app.state, "desktop_bridge", None)
+    if bridge is not None and (res.get("applied") or res.get("rolled_back")):
+        await bridge.broadcast(DesktopEnvelope(event_type="settings_updated", payload={"settings": res["settings"]}))
+        await bridge.broadcast(DesktopEnvelope(event_type="state_update", payload=bridge.snapshot_state()))
+    return res
+
+
+@router.post("/system/models/rollback", tags=["system"])
+async def rollback_system_model_configuration(
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Restore the last known working AI model configuration."""
+    _require_desktop_token(request)
+    from jarvis.api.desktop_bridge import DesktopEnvelope
+
+    res = await engine.rollback_model_configuration()
+    bridge = getattr(request.app.state, "desktop_bridge", None)
+    if bridge is not None and res.get("restored"):
+        await bridge.broadcast(DesktopEnvelope(event_type="settings_updated", payload={"settings": res["settings"]}))
+        await bridge.broadcast(DesktopEnvelope(event_type="state_update", payload=bridge.snapshot_state()))
+    return res
+
+
+@router.get("/permissions/status", tags=["permissions"])
+async def get_permissions_status(
+    refresh: bool = False,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Return cross-platform OS + JARVIS feature permission status, folders, and onboarding summary."""
+    perms = [r.to_dict() for r in engine.permissions.inspect_all(force_refresh=refresh)]
+    folders = [f.to_dict() for f in engine.permissions.get_authorized_folder_rules()]
+    return {
+        "permissions": perms,
+        "authorized_folders": folders,
+        "onboarding": engine.permissions.get_onboarding_summary(),
+    }
+
+
+@router.post("/permissions/preference", tags=["permissions"])
+async def update_permission_preference(
+    request: Request,
+    payload: Dict[str, Any] = Body(...),
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Enable/disable a persistent JARVIS feature permission with immediate live device stop on revoke."""
+    _require_desktop_token(request)
+    from jarvis.api.desktop_bridge import DesktopEnvelope
+
+    key = str(payload.get("preference_key") or "").strip()
+    enabled = bool(payload.get("enabled", False))
+    res = await engine.permissions.set_feature_preference(key, enabled)
+    if not res.get("ok"):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=res.get("message", "Invalid preference"))
+    if key == "voice_enabled" and not enabled:
+        bridge = getattr(request.app.state, "desktop_bridge", None)
+        if bridge is not None:
+            try:
+                await bridge.set_voice_muted(True)
+            except Exception:
+                pass
+    bridge = getattr(request.app.state, "desktop_bridge", None)
+    if bridge is not None:
+        await bridge.broadcast(DesktopEnvelope(event_type="settings_updated", payload={"settings": engine.desktop_settings.as_dict()}))
+    return res
+
+
+@router.post("/permissions/request", tags=["permissions"])
+async def request_permission_check(
+    request: Request,
+    payload: Dict[str, Any] = Body(...),
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Single-flight user-initiated permission status check & OS settings guidance."""
+    _require_desktop_token(request)
+    pid = str(payload.get("permission_id") or "").strip()
+    return await engine.permissions.request_permission(pid)
+
+
+@router.post("/permissions/open-settings", tags=["permissions"])
+async def open_permission_system_settings(
+    request: Request,
+    payload: Dict[str, Any] = Body(...),
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Open OS privacy settings page cleanly for the specified permission identifier."""
+    _require_desktop_token(request)
+    pid = str(payload.get("permission_id") or "").strip()
+    return await asyncio.to_thread(engine.permissions.open_system_settings, pid)
+
+
+@router.post("/permissions/folders", tags=["permissions"])
+async def authorize_folder_access(
+    request: Request,
+    payload: Dict[str, Any] = Body(...),
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Add or update a scoped authorized folder (`read_only` or `read_write`)."""
+    _require_desktop_token(request)
+    raw_path = str(payload.get("path") or "").strip()
+    access = "read_only" if str(payload.get("access") or "").lower() == "read_only" else "read_write"
+    try:
+        return await engine.permissions.add_authorized_folder(raw_path, access=access, label=payload.get("label"))
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.delete("/permissions/folders", tags=["permissions"])
+async def revoke_folder_access(
+    request: Request,
+    path: str,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Remove a remembered folder authorization."""
+    _require_desktop_token(request)
+    return await engine.permissions.remove_authorized_folder(path)
 
 
 @router.post("/agent/tasks", tags=["agent"])
@@ -895,6 +1051,18 @@ def _collect_audio_devices_safe() -> Dict[str, List[Dict[str, Any]]]:
     inputs: List[Dict[str, Any]] = []
     outputs: List[Dict[str, Any]] = []
     try:
+        from jarvis.platform.audio_backend import enumerate_portaudio_devices
+
+        all_devs = enumerate_portaudio_devices()
+        if all_devs:
+            for d in all_devs:
+                item = d.to_dict()
+                if d.kind == "input":
+                    inputs.append(item)
+                else:
+                    outputs.append(item)
+            return {"input_devices": inputs, "output_devices": outputs}
+
         import sounddevice as sd
 
         devs = sd.query_devices()
@@ -935,13 +1103,13 @@ def _collect_voices_safe(engine: JarvisEngine) -> List[Dict[str, str]]:
 
 
 def _collect_tts_engines_safe(engine: JarvisEngine) -> Dict[str, Any]:
-    from pathlib import Path
     from jarvis.voice.tts import (
         ChatterboxMultilingualProvider,
         IsolatedTTSWorkerClient,
         KokoroTTSProvider,
         MacOSSayTTSProvider,
         Qwen3TTSProvider,
+        WindowsSapiTTSProvider,
     )
 
     s = engine.settings
@@ -950,26 +1118,32 @@ def _collect_tts_engines_safe(engine: JarvisEngine) -> Dict[str, Any]:
     qwen = Qwen3TTSProvider(worker, model_path=s.qwen3_tts_model_path)
     cb = ChatterboxMultilingualProvider(worker, model_path=s.chatterbox_model_path, kokoro_provider=kokoro)
     macos = MacOSSayTTSProvider()
+    win_sapi = WindowsSapiTTSProvider()
     return {
         "qwen3-tts": {
             "label": "Qwen3-TTS 0.6B CustomVoice",
             "available": qwen.is_available(),
-            "role": "Primary expressive English engine",
+            "role": "Primary expressive English engine (Apple Silicon)",
         },
         "chatterbox": {
             "label": "Chatterbox Multilingual v3",
             "available": cb.is_available(),
-            "role": "Hindi & Hinglish multilingual engine",
+            "role": "Hindi & Hinglish multilingual engine (Apple Silicon)",
         },
         "kokoro": {
             "label": "Kokoro-82M ONNX",
             "available": kokoro.is_available(),
-            "role": "Fast lightweight fallback",
+            "role": "Cross-platform local neural speech engine",
         },
         "macos": {
             "label": "macOS Native Speech",
             "available": macos.is_available(),
-            "role": "Final system fallback",
+            "role": "Native macOS fallback",
+        },
+        "windows-sapi": {
+            "label": "Windows SAPI5 Speech",
+            "available": win_sapi.is_available(),
+            "role": "Native Windows offline fallback",
         },
     }
 
@@ -979,10 +1153,17 @@ async def _gather_settings_runtime(engine: JarvisEngine) -> Dict[str, Any]:
     import socket as _sock
     from pathlib import Path as _Path
     from jarvis import __version__
-    from jarvis.platform import get_platform_adapter
+    from jarvis.platform import get_hardware_service, get_platform_adapter
     from jarvis.tools.browser import get_browser_manager
 
     ollama_status = await engine.ollama.check_health()
+    hw_intel = (
+        await get_hardware_service().get_profile(
+            ollama_client=engine.ollama,
+            settings=engine.settings,
+        )
+    ).to_dict()
+    model_recs = await engine.get_model_recommendations(force_refresh=False)
     audio_devs = _collect_audio_devices_safe()
     adapter = get_platform_adapter()
     detailed_perms = (
@@ -991,7 +1172,7 @@ async def _gather_settings_runtime(engine: JarvisEngine) -> Dict[str, Any]:
         else {}
     )
     managed_stat = await get_browser_manager().health_check()
-    chrome_app = _Path("/Applications/Google Chrome.app").exists()
+    chrome_app = _Path("/Applications/Google Chrome.app").exists() if _plat.system() == "Darwin" else False
     b_cfg = engine.desktop_settings.get().browser
     # Fast non-blocking check if local internet DNS is reachable without making heavy web requests
     internet_ok = False
@@ -1023,11 +1204,18 @@ async def _gather_settings_runtime(engine: JarvisEngine) -> Dict[str, Any]:
                 "available": ollama_status.reachable,
                 "detail": f"{engine.ollama.model} ({len(ollama_status.available_models)} model(s))" if ollama_status.reachable else "Not running on 127.0.0.1:11434",
             },
-            "vaani_asr": {
-                "label": "Vaani-1 Speech Recognition",
-                "available": _Path(engine.settings.voice_asr_model_dir if hasattr(engine.settings, "voice_asr_model_dir") else "models").exists(),
-                "detail": "Configured local ASR",
-            },
+            "vaani_asr": (
+                lambda _desc: {
+                    "label": "Vaani-1 Speech Recognition",
+                    "available": _desc.vaani_multilingual_ready,
+                    "detail": f"{_desc.preferred_compute_backend} · {'Ready' if _desc.model_exists else 'Model missing'}",
+                }
+            )(
+                __import__("jarvis.voice.stt", fromlist=["inspect_asr_runtime_compatibility"]).inspect_asr_runtime_compatibility(
+                    model_name=engine.settings.whisper_model,
+                    models_dir=engine.settings.whisper_models_dir,
+                )
+            ),
             "vision_model": {
                 "label": "Vision Engine",
                 "available": ollama_status.reachable,
@@ -1067,6 +1255,10 @@ async def _gather_settings_runtime(engine: JarvisEngine) -> Dict[str, Any]:
         "input_devices": audio_devs["input_devices"],
         "output_devices": audio_devs["output_devices"],
         "detailed_permissions": detailed_perms,
+        "permission_records": [r.to_dict() for r in engine.permissions.inspect_all()],
+        "authorized_folders": [f.to_dict() for f in engine.permissions.get_authorized_folder_rules()],
+        "hardware_intelligence": hw_intel,
+        "model_recommendations": model_recs,
         "unsupported_options": [
             "voice_pitch (Kokoro-82M ONNX fixed pitch per voice profile)",
             "custom_wake_word_phrase (Sherpa-ONNX keyword model uses Hey Jarvis / Hey Friday)",
@@ -1307,7 +1499,10 @@ async def preview_voice_sample(
     samples, sr = synth_res.samples, synth_res.sample_rate
     played = False
     if len(samples) > 0:
-        player = InterruptibleAudioPlayer(output_device=cfg.voice.output_device)
+        player = InterruptibleAudioPlayer(
+            output_device=cfg.voice.output_device,
+            auto_fallback=bool(getattr(cfg.voice, "auto_fallback_device", False)),
+        )
         request.app.state._voice_preview_player = player
         played = bool(await player.play(samples, sr))
     return {"played": played, "voice": voice_id, "speed": body.speed, "backend": synth_res.engine}
@@ -1434,6 +1629,63 @@ async def get_desktop_state(request: Request) -> dict:
     """Return synchronized assistant, personality, microphone, and Ollama state for desktop UI."""
     bridge = request.app.state.desktop_bridge
     return await bridge.refresh_health()
+
+
+@router.get("/desktop/capabilities", tags=["desktop"])
+async def get_desktop_capabilities(
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Return cross-platform desktop UI, tray, shortcut, session, and runtime prerequisites."""
+    from jarvis.platform import get_platform_adapter, get_platform_adapter_registry
+
+    reg = get_platform_adapter_registry()
+    info = reg.get_platform_info()
+    adapter = get_platform_adapter()
+    cap_snap = reg.get_capability_registry().snapshot()
+    session_limits = (
+        adapter.get_session_limitations() if hasattr(adapter, "get_session_limitations") else []
+    )
+    runtime_prereqs: Dict[str, Any] = {}
+    if info.os_family == "windows":
+        runtime_prereqs = {
+            "webview_runtime": "Microsoft Edge WebView2 Evergreen Runtime",
+            "vc_redist": "Visual C++ 2015-2022 Redistributable (optional depending on Python wheels)",
+            "notes": "No automatic runtime installation is performed; Phase 13 installer handles prerequisites.",
+        }
+    elif info.os_family == "linux":
+        runtime_prereqs = {
+            "webview_runtime": "webkit2gtk-4.1",
+            "audio_tools": ["wpctl (PipeWire)", "pactl (PulseAudio)", "amixer (ALSA)"],
+            "desktop_tools": ["xdg-open", "notify-send", "grim/scrot", "nmcli", "wmctrl (X11)"],
+            "session_type": info.display_server or "unknown",
+        }
+    elif info.os_family == "macos":
+        runtime_prereqs = {
+            "webview_runtime": "WKWebView (built into macOS)",
+        }
+
+    return {
+        "platform": info.to_dict(),
+        "capabilities": cap_snap["capabilities"],
+        "desktop": {
+            "titlebar_style": "overlay_traffic_lights" if info.os_family == "macos" else "custom_native_controls",
+            "window_controls_side": "left" if info.os_family == "macos" else "right",
+            "shortcut_modifier": "Cmd" if info.os_family == "macos" else "Ctrl",
+            "session_limitations": session_limits,
+            "voice_permission_granted": bool(
+                next(
+                    (
+                        r.effective_allowed
+                        for r in engine.permissions.inspect_all()
+                        if r.permission_id == "microphone"
+                    ),
+                    False,
+                )
+            ),
+        },
+        "runtime_prerequisites": runtime_prereqs,
+    }
 
 
 @router.post("/desktop/mic/toggle", tags=["desktop"])
@@ -1915,16 +2167,24 @@ async def delete_speaker_profile(request: Request, engine: JarvisEngine = Depend
 
 @router.get("/voice/status", response_model=VoiceStatusResponse, tags=["voice"])
 async def voice_status(engine: JarvisEngine = Depends(get_engine)) -> VoiceStatusResponse:
-    """Inspect local STT, TTS, VAD, and macOS audio device readiness."""
+    """Inspect local STT, TTS, VAD, and cross-platform audio device readiness."""
     from pathlib import Path
 
     s = engine.settings
+    cfg = engine.desktop_settings.get()
     stt = WhisperSTT(
         model_name=s.whisper_model,
         models_dir=s.whisper_models_dir,
         n_threads=s.whisper_threads,
     )
-    audio = check_audio_devices(mic_device=s.mic_device, output_device=s.output_device)
+    runtime_desc = stt.inspect_runtime()
+    mic_pref = cfg.mic.input_device if cfg.mic.input_device is not None else s.mic_device
+    out_pref = cfg.voice.output_device if cfg.voice.output_device is not None else s.output_device
+    audio = check_audio_devices(
+        mic_device=mic_pref,
+        output_device=out_pref,
+        auto_fallback=bool(getattr(cfg.mic, "auto_fallback_device", False)),
+    )
     return VoiceStatusResponse(
         whisper_model=s.whisper_model,
         whisper_model_available=stt.resolve_model_path() is not None,
@@ -1940,7 +2200,104 @@ async def voice_status(engine: JarvisEngine = Depends(get_engine)) -> VoiceStatu
         silence_duration_ms=s.silence_duration_ms,
         allow_interruption=s.allow_interruption,
         error=audio.error,
+        compute_backend=runtime_desc.preferred_compute_backend,
+        permission_granted=audio.permission_granted,
+        permission_status=audio.permission_status,
+        fallback_notice=audio.fallback_notice,
     )
+
+
+@router.get("/voice/device-status", tags=["voice"])
+async def voice_device_status(engine: JarvisEngine = Depends(get_engine)) -> dict:
+    """Inspect active audio backends, selected microphone/output, permissions, and device list."""
+    cfg = engine.desktop_settings.get()
+    s = engine.settings
+    mic_pref = cfg.mic.input_device if cfg.mic.input_device is not None else s.mic_device
+    out_pref = cfg.voice.output_device if cfg.voice.output_device is not None else s.output_device
+    status = check_audio_devices(
+        mic_device=mic_pref,
+        output_device=out_pref,
+        auto_fallback=bool(getattr(cfg.mic, "auto_fallback_device", False)),
+    )
+    devs = _collect_audio_devices_safe()
+    return {
+        "has_microphone": status.has_input,
+        "has_speaker": status.has_output,
+        "input_device_name": status.input_name,
+        "output_device_name": status.output_name,
+        "selection_source": status.selection_source,
+        "host_api": status.host_api,
+        "fallback_notice": status.fallback_notice,
+        "permission_granted": status.permission_granted,
+        "permission_status": status.permission_status,
+        "permission_settings_url": status.permission_settings_url,
+        "auto_fallback_device": bool(getattr(cfg.mic, "auto_fallback_device", False)),
+        "error": status.error,
+        "input_devices": devs["input_devices"],
+        "output_devices": devs["output_devices"],
+    }
+
+
+@router.post("/voice/mic-test", tags=["voice"])
+async def test_microphone_level(
+    request: Request,
+    engine: JarvisEngine = Depends(get_engine),
+) -> dict:
+    """Measure transient microphone input level on demand without persisting raw audio."""
+    _require_desktop_token(request)
+    from jarvis.voice.audio import AudioDeviceError, MicrophoneStream, compute_normalized_level
+
+    body: Dict[str, Any] = {}
+    try:
+        raw = await request.json()
+        if isinstance(raw, dict):
+            body = raw
+    except Exception:
+        body = {}
+
+    cfg = engine.desktop_settings.get()
+    target_device = body.get("input_device", cfg.mic.input_device)
+    duration_s = max(0.25, min(1.2, float(body.get("duration_seconds", 0.6))))
+    auto_fallback = bool(getattr(cfg.mic, "auto_fallback_device", False))
+
+    probe = MicrophoneStream(
+        sample_rate=engine.settings.voice_sample_rate,
+        chunk_samples=engine.settings.voice_chunk_samples,
+        device=target_device,
+        auto_fallback=auto_fallback,
+        owner_id="settings_mic_test",
+    )
+    peak_level = 0.0
+    speech_detected = False
+    try:
+        await probe.start()
+        deadline = time.monotonic() + duration_s
+        while time.monotonic() < deadline:
+            frame = await probe.read_frame(timeout=0.15)
+            if frame is None:
+                continue
+            lvl, _ = compute_normalized_level(frame)
+            if lvl > peak_level:
+                peak_level = lvl
+            if lvl >= 0.08:
+                speech_detected = True
+        return {
+            "ok": True,
+            "level": round(peak_level, 3),
+            "speech_detected": speech_detected,
+            "device_name": probe.resolved_device_name or "System Default",
+            "notice": probe.last_selection_notice,
+        }
+    except AudioDeviceError as exc:
+        return {
+            "ok": False,
+            "level": 0.0,
+            "speech_detected": False,
+            "device_name": target_device or "System Default",
+            "error": str(exc),
+        }
+    finally:
+        await probe.stop()
 
 
 @router.post("/chat", response_model=ChatResponse, tags=["chat"])
@@ -2138,13 +2495,23 @@ async def delete_session(
 
 @router.get("/vision/status", tags=["vision"])
 async def vision_status(engine: JarvisEngine = Depends(get_engine)) -> dict:
-    """Inspect vision permissions, active screen/camera/gesture sessions, and model config."""
+    """Inspect vision permissions, active screen/camera/gesture sessions, OCR, and model config."""
     from jarvis.platform import get_platform_adapter
 
     adapter = get_platform_adapter()
+    ocr_caps = (
+        engine.vision.ocr.inspect_capabilities()
+        if hasattr(engine.vision.ocr, "inspect_capabilities")
+        else {"active_backend": getattr(engine.vision.ocr, "name", "apple-vision")}
+    )
+    model_desc = await engine.vision.inspect_model_compatibility()
     return {
         "vision_model": engine.settings.vision_model,
+        "vision_model_loaded": model_desc.available,
+        "vision_model_info": model_desc.to_dict(),
+        "ocr_capabilities": ocr_caps,
         "permissions": adapter.check_vision_permissions(),
+        "detailed_permissions": adapter.check_all_permissions() if hasattr(adapter, "check_all_permissions") else {},
         "displays": adapter.get_displays(),
         "screen_session": engine.vision.screen.session_status(),
         "camera": engine.camera.status(),
@@ -2520,6 +2887,16 @@ async def analyze_captured_screen(
             source=VisualSource.SCREEN,
             force_vlm=(body.mode != "ocr"),
         )
+        engine.context_manager.record_visual_observation(
+            body.conversation_id if hasattr(body, "conversation_id") else "desktop",
+            source="screen",
+            summary=obs.summary,
+            ocr_text=obs.ocr_text,
+            errors_detected=obs.errors_detected,
+            app_name=obs.app_name,
+            window_title=obs.window_title,
+            route_used=obs.route_used,
+        )
         return obs.model_dump()
     finally:
         try:
@@ -2838,6 +3215,8 @@ async def start_local_ollama_if_needed(
     health = await engine.ollama.check_health()
     if health.reachable:
         return {"running": True, "started": False, "detail": "Ollama is already running."}
+    if _plat.system() != "Darwin":
+        return {"running": False, "started": False, "detail": "Automatic Ollama app launch is macOS-specific; start ollama serve locally."}
     ollama_app = _Path("/Applications/Ollama.app")
     if ollama_app.is_dir():
         await asyncio.to_thread(

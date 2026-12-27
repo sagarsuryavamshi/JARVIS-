@@ -241,3 +241,7 @@ class VoiceStatusResponse(BaseModel):
     silence_duration_ms: int
     allow_interruption: bool
     error: Optional[str] = None
+    compute_backend: Optional[str] = None
+    permission_granted: bool = True
+    permission_status: str = "unknown"
+    fallback_notice: Optional[str] = None

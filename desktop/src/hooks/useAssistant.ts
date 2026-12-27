@@ -1,3 +1,4 @@
+import { useCallback, useMemo } from "react";
 import { useAssistantStore } from "../stores/assistantStore";
 import { backendClient } from "../services/backendClient";
 import { getPrimaryConversationTask } from "../services/taskProgressReducer";
@@ -12,6 +13,49 @@ import type {
 const EMPTY_MESSAGES: ChatMessage[] = [];
 const EMPTY_ATTACHMENTS: AttachmentMeta[] = [];
 const EMPTY_TASKS: TrackedTaskProgress[] = [];
+
+const stableUpdatePreferences = (updates: Partial<DesktopPreferences>) =>
+  backendClient.updatePreferences(updates);
+const stableResolveApproval = (decision: "approve" | "deny") =>
+  backendClient.resolveApproval(decision);
+const stableResolveTaskApproval = (
+  taskId: string | null | undefined,
+  approvalId: string | null | undefined,
+  decision: "approve" | "deny",
+  sessionId?: string
+) => backendClient.resolveTaskApproval(taskId, approvalId, decision, sessionId);
+const stableCancelTask = (taskId: string, conversationId?: string) =>
+  backendClient.cancelTask(taskId, conversationId);
+const stableClearError = () => backendClient.acknowledgeError();
+const stableRetryConnection = () => backendClient.retryConnection();
+const stableSendMessage = (text: string) => backendClient.sendMessage(text);
+const stableNewConversation = (temporary = false, opts?: { switchToChatMode?: boolean }) =>
+  backendClient.createNewConversation({ temporary, ...opts });
+const stableOpenConversation = (cid: string, opts?: { switchToChatMode?: boolean }) =>
+  backendClient.openConversation(cid, opts);
+const stableSearchConversations = (q: string) => backendClient.loadConversations(q);
+const stableRenameConversation = (cid: string, title: string) =>
+  backendClient.renameConversation(cid, title);
+const stablePinConversation = (cid: string, pinned: boolean) =>
+  backendClient.togglePinConversation(cid, pinned);
+const stableArchiveConversation = (cid: string, archived: boolean) =>
+  backendClient.toggleArchiveConversation(cid, archived);
+const stableDeleteConversation = (cid: string) => backendClient.deleteConversation(cid);
+const stableExportConversation = (cid: string, fmt: "markdown" | "text") =>
+  backendClient.exportConversation(cid, fmt);
+const stableSpeakMessage = (msgId: string, text: string) =>
+  backendClient.speakMessage(msgId, text);
+const stableStopSpeaking = () => backendClient.stopSpeaking();
+const stableCaptureScreen = (mode?: "active_window" | "full_display") =>
+  backendClient.captureScreenToComposer(mode);
+const stableCaptureCamera = () => backendClient.captureCameraToComposer();
+const stableSaveCodeFile = (filename: string, content: string) =>
+  backendClient.saveCodeFile(filename, content);
+const stableSwitchPersonality = (id: string) => backendClient.switchPersonality(id);
+const stableToggleMic = (
+  action: "start" | "stop" | "mute" | "unmute" | "toggle" | "interrupt" = "toggle",
+  handsFree = false
+) => backendClient.toggleMic(action, handsFree);
 
 export function useAssistant() {
   const operationalState = useAssistantStore((s) => s.operationalState);
@@ -32,6 +76,10 @@ export function useAssistant() {
   const setReducedMotionPref = useAssistantStore((s) => s.setReducedMotionPref);
   const preferences = useAssistantStore((s) => s.preferences);
   const resolvingApprovalKeys = useAssistantStore((s) => s.resolvingApprovalKeys);
+  const stableSetInterfaceMode = useCallback(
+    (mode: InterfaceMode) => setInterfaceMode(mode),
+    [setInterfaceMode]
+  );
   return {
     operationalState,
     activeTool,
@@ -40,7 +88,7 @@ export function useAssistant() {
     pendingApproval,
     error,
     interfaceMode,
-    setInterfaceMode: (mode: InterfaceMode) => setInterfaceMode(mode),
+    setInterfaceMode: stableSetInterfaceMode,
     sidebarOpen,
     setSidebarOpen,
     settingsOpen,
@@ -51,17 +99,11 @@ export function useAssistant() {
     setReducedMotionPref,
     preferences,
     resolvingApprovalKeys,
-    updatePreferences: (updates: Partial<DesktopPreferences>) => backendClient.updatePreferences(updates),
-    resolveApproval: (decision: "approve" | "deny") => backendClient.resolveApproval(decision),
-    resolveTaskApproval: (
-      taskId: string | null | undefined,
-      approvalId: string | null | undefined,
-      decision: "approve" | "deny",
-      sessionId?: string
-    ) => backendClient.resolveTaskApproval(taskId, approvalId, decision, sessionId),
-    cancelTask: (taskId: string, conversationId?: string) =>
-      backendClient.cancelTask(taskId, conversationId),
-    clearError: () => backendClient.acknowledgeError(),
+    updatePreferences: stableUpdatePreferences,
+    resolveApproval: stableResolveApproval,
+    resolveTaskApproval: stableResolveTaskApproval,
+    cancelTask: stableCancelTask,
+    clearError: stableClearError,
   };
 }
 
@@ -73,7 +115,7 @@ export function useBackend() {
     connected,
     info,
     ollama,
-    retryConnection: () => backendClient.retryConnection(),
+    retryConnection: stableRetryConnection,
   };
 }
 
@@ -87,7 +129,7 @@ export function useConversation() {
   const tasks = useAssistantStore(
     (s) => s.tasksByConversation[s.activeConversationId] ?? EMPTY_TASKS
   );
-  const activeTask = getPrimaryConversationTask(tasks);
+  const activeTask = useMemo(() => getPrimaryConversationTask(tasks), [tasks]);
   const activeRequestId = useAssistantStore(
     (s) => s.activeRequestsByConversation[s.activeConversationId] ?? null
   );
@@ -103,6 +145,40 @@ export function useConversation() {
   const setDraft = useAssistantStore((s) => s.setDraft);
   const clearMessages = useAssistantStore((s) => s.clearMessages);
 
+  const handleSetDraft = useCallback(
+    (text: string) => {
+      setDraft(activeConversationId, text);
+      backendClient.sendDraftSync(activeConversationId, text);
+    },
+    [activeConversationId, setDraft]
+  );
+  const handleClearMessages = useCallback(
+    () => clearMessages(activeConversationId),
+    [activeConversationId, clearMessages]
+  );
+  const handleCancelRequest = useCallback(
+    () => backendClient.cancelActiveRequest(activeConversationId),
+    [activeConversationId]
+  );
+  const handleRegenerateMessage = useCallback(
+    (msgId: string) => backendClient.regenerateResponse(activeConversationId, msgId),
+    [activeConversationId]
+  );
+  const handleEditAndResend = useCallback(
+    (msgId: string, newContent: string) =>
+      backendClient.editAndResendMessage(activeConversationId, msgId, newContent),
+    [activeConversationId]
+  );
+  const handleUploadFile = useCallback(
+    (file: File | Blob, name: string) =>
+      backendClient.uploadAttachmentFile(file, name, activeConversationId),
+    [activeConversationId]
+  );
+  const handleRemoveAttachment = useCallback(
+    (attId: string) => backendClient.removeAttachment(attId, activeConversationId),
+    [activeConversationId]
+  );
+
   return {
     activeConversationId,
     activeConversationTemporary,
@@ -113,39 +189,31 @@ export function useConversation() {
     activeRequestId,
     isStreaming: activeRequestId !== null,
     draft,
-    setDraft: (text: string) => {
-      setDraft(activeConversationId, text);
-      backendClient.sendDraftSync(activeConversationId, text);
-    },
+    setDraft: handleSetDraft,
     stagedAttachments,
     speakingMessageId,
     open,
     setOpen,
-    clearMessages: () => clearMessages(activeConversationId),
-    sendMessage: (text: string) => backendClient.sendMessage(text),
-    cancelRequest: () => backendClient.cancelActiveRequest(activeConversationId),
-    newConversation: (temporary = false, opts?: { switchToChatMode?: boolean }) =>
-      backendClient.createNewConversation({ temporary, ...opts }),
-    openConversation: (cid: string, opts?: { switchToChatMode?: boolean }) =>
-      backendClient.openConversation(cid, opts),
-    searchConversations: (q: string) => backendClient.loadConversations(q),
-    renameConversation: (cid: string, title: string) => backendClient.renameConversation(cid, title),
-    pinConversation: (cid: string, pinned: boolean) => backendClient.togglePinConversation(cid, pinned),
-    archiveConversation: (cid: string, archived: boolean) => backendClient.toggleArchiveConversation(cid, archived),
-    deleteConversation: (cid: string) => backendClient.deleteConversation(cid),
-    exportConversation: (cid: string, fmt: "markdown" | "text") => backendClient.exportConversation(cid, fmt),
-    regenerateMessage: (msgId: string) => backendClient.regenerateResponse(activeConversationId, msgId),
-    editAndResend: (msgId: string, newContent: string) =>
-      backendClient.editAndResendMessage(activeConversationId, msgId, newContent),
-    speakMessage: (msgId: string, text: string) => backendClient.speakMessage(msgId, text),
-    stopSpeaking: () => backendClient.stopSpeaking(),
-    uploadFile: (file: File | Blob, name: string) =>
-      backendClient.uploadAttachmentFile(file, name, activeConversationId),
-    removeAttachment: (attId: string) => backendClient.removeAttachment(attId, activeConversationId),
-    captureScreen: (mode?: "active_window" | "full_display") =>
-      backendClient.captureScreenToComposer(mode),
-    captureCamera: () => backendClient.captureCameraToComposer(),
-    saveCodeFile: (filename: string, content: string) => backendClient.saveCodeFile(filename, content),
+    clearMessages: handleClearMessages,
+    sendMessage: stableSendMessage,
+    cancelRequest: handleCancelRequest,
+    newConversation: stableNewConversation,
+    openConversation: stableOpenConversation,
+    searchConversations: stableSearchConversations,
+    renameConversation: stableRenameConversation,
+    pinConversation: stablePinConversation,
+    archiveConversation: stableArchiveConversation,
+    deleteConversation: stableDeleteConversation,
+    exportConversation: stableExportConversation,
+    regenerateMessage: handleRegenerateMessage,
+    editAndResend: handleEditAndResend,
+    speakMessage: stableSpeakMessage,
+    stopSpeaking: stableStopSpeaking,
+    uploadFile: handleUploadFile,
+    removeAttachment: handleRemoveAttachment,
+    captureScreen: stableCaptureScreen,
+    captureCamera: stableCaptureCamera,
+    saveCodeFile: stableSaveCodeFile,
   };
 }
 
@@ -155,7 +223,7 @@ export function usePersonality() {
   return {
     personality,
     personalities,
-    switchPersonality: (id: string) => backendClient.switchPersonality(id),
+    switchPersonality: stableSwitchPersonality,
   };
 }
 
@@ -164,9 +232,6 @@ export function useAudioState() {
   return {
     mic,
     subscribeAudioLevels: backendClient.subscribeAudioLevels,
-    toggleMic: (
-      action: "start" | "stop" | "mute" | "unmute" | "toggle" | "interrupt" = "toggle",
-      handsFree = false
-    ) => backendClient.toggleMic(action, handsFree),
+    toggleMic: stableToggleMic,
   };
 }

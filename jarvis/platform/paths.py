@@ -4,15 +4,33 @@ from __future__ import annotations
 
 import logging
 import os
-import platform
 import shutil
 import sqlite3
 import time
+import tempfile
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Dict
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any, Dict, Mapping, Optional
+
+from jarvis.platform.detection import OSFamily, PlatformInfo, detect_platform_info
 
 logger = logging.getLogger("jarvis.paths")
+
+
+@dataclass(frozen=True)
+class UserDirectories:
+    """Resolved OS-appropriate user and application directories."""
+
+    os_family: OSFamily
+    home_dir: Path
+    documents_dir: Path
+    downloads_dir: Path
+    app_data_dir: Path
+    config_dir: Path
+    cache_dir: Path
+    temp_dir: Path
+    logs_dir: Path
+    models_dir: Path
 
 
 @dataclass(frozen=True)
@@ -28,28 +46,122 @@ class AppPaths:
     backups_dir: Path
 
 
-def _os_user_data_root(app_name: str = "JARVIS") -> Path:
-    system = platform.system()
-    home = Path.home()
-    if system == "Darwin":
-        return home / "Library" / "Application Support" / app_name
-    if system == "Windows":
-        appdata = os.environ.get("APPDATA")
-        return (Path(appdata) / app_name) if appdata else (home / "AppData" / "Roaming" / app_name)
-    xdg = os.environ.get("XDG_DATA_HOME")
-    return (Path(xdg) / app_name.lower()) if xdg else (home / ".local" / "share" / app_name.lower())
+def _env_path(environ: Mapping[str, str], key: str) -> Optional[Path]:
+    raw = (environ.get(key) or "").strip()
+    return Path(raw) if raw else None
 
 
-def _os_logs_root(app_name: str = "JARVIS", fallback_base: Optional[Path] = None) -> Path:
-    if platform.system() == "Darwin":
-        return Path.home() / "Library" / "Logs" / app_name
-    return (fallback_base or _os_user_data_root(app_name)) / "logs"
+def resolve_user_directories(
+    *,
+    app_name: str = "JARVIS",
+    platform_info: Optional[PlatformInfo] = None,
+    env: Optional[Mapping[str, str]] = None,
+    home: Optional[Path] = None,
+) -> UserDirectories:
+    """Resolve user, config, data, cache, temp, logs, and model folders for macOS, Windows, or Linux.
+
+    Preserves existing macOS locations (`~/Library/Application Support/JARVIS`, `~/Library/Logs/JARVIS`,
+    `~/Library/Caches/JARVIS`) while supporting `APPDATA`/`LOCALAPPDATA` on Windows and XDG on Linux.
+    Handles spaces and Unicode path components via `pathlib.Path`.
+    """
+    info = platform_info or detect_platform_info()
+    environ = env if env is not None else os.environ
+    os_fam = info.os_family
+
+    # Use OS-appropriate PurePath normalization when simulating foreign paths on non-native OSes
+    def _join(base: Path, *parts: str) -> Path:
+        base_str = str(base)
+        if os_fam == "windows" and ("\\" in base_str or (len(base_str) >= 2 and base_str[1] == ":")):
+            return Path(str(PureWindowsPath(base_str).joinpath(*parts)))
+        if os.name == "nt" and os_fam != "windows" and base_str.startswith("/"):
+            return Path(str(PurePosixPath(base_str).joinpath(*parts)))
+        return Path(base_str, *parts)
+
+    if home is not None:
+        home_dir = home
+    elif os_fam == "windows":
+        home_dir = _env_path(environ, "USERPROFILE") or Path.home()
+    else:
+        home_dir = _env_path(environ, "HOME") or Path.home()
+
+    documents_dir = _env_path(environ, "XDG_DOCUMENTS_DIR") or _join(home_dir, "Documents")
+    downloads_dir = _env_path(environ, "XDG_DOWNLOAD_DIR") or _join(home_dir, "Downloads")
+
+    if os_fam == "macos":
+        app_data_dir = _join(home_dir, "Library", "Application Support", app_name)
+        config_dir = _join(app_data_dir, "config")
+        logs_dir = _join(home_dir, "Library", "Logs", app_name)
+        cache_dir = _join(home_dir, "Library", "Caches", app_name)
+    elif os_fam == "windows":
+        roaming = _env_path(environ, "APPDATA") or _join(home_dir, "AppData", "Roaming")
+        local = _env_path(environ, "LOCALAPPDATA") or _join(home_dir, "AppData", "Local")
+        app_data_dir = _join(roaming, app_name)
+        config_dir = _join(app_data_dir, "config")
+        cache_dir = _join(local, app_name, "Cache")
+        logs_dir = _join(local, app_name, "Logs")
+    else:
+        slug = app_name.lower()
+        xdg_data = _env_path(environ, "XDG_DATA_HOME") or _join(home_dir, ".local", "share")
+        xdg_cfg = _env_path(environ, "XDG_CONFIG_HOME") or _join(home_dir, ".config")
+        xdg_cache = _env_path(environ, "XDG_CACHE_HOME") or _join(home_dir, ".cache")
+        xdg_state = _env_path(environ, "XDG_STATE_HOME") or _join(home_dir, ".local", "state")
+        app_data_dir = _join(xdg_data, slug)
+        config_dir = _join(xdg_cfg, slug)
+        cache_dir = _join(xdg_cache, slug)
+        logs_dir = _join(xdg_state, slug, "logs")
+
+    temp_root = (
+        _env_path(environ, "TEMP")
+        or _env_path(environ, "TMPDIR")
+        or Path(tempfile.gettempdir())
+    )
+    temp_dir = _join(temp_root, app_name if os_fam != "linux" else app_name.lower())
+
+    resources_env = (environ.get("JARVIS_RESOURCES_DIR") or "").strip()
+    resources_dir = Path(resources_env) if resources_env else None
+    models_dir = (
+        _env_path(environ, "JARVIS_MODELS_DIR")
+        or (_join(resources_dir, "models") if resources_dir is not None else _join(app_data_dir, "models"))
+    )
+
+    return UserDirectories(
+        os_family=os_fam,
+        home_dir=home_dir,
+        documents_dir=documents_dir,
+        downloads_dir=downloads_dir,
+        app_data_dir=app_data_dir,
+        config_dir=config_dir,
+        cache_dir=cache_dir,
+        temp_dir=temp_dir,
+        logs_dir=logs_dir,
+        models_dir=models_dir,
+    )
 
 
-def _os_cache_root(app_name: str = "JARVIS", fallback_base: Optional[Path] = None) -> Path:
-    if platform.system() == "Darwin":
-        return Path.home() / "Library" / "Caches" / app_name
-    return (fallback_base or _os_user_data_root(app_name)) / "cache"
+def _os_user_data_root(app_name: str = "JARVIS", platform_info: Optional[PlatformInfo] = None) -> Path:
+    return resolve_user_directories(app_name=app_name, platform_info=platform_info).app_data_dir
+
+
+def _os_logs_root(
+    app_name: str = "JARVIS",
+    fallback_base: Optional[Path] = None,
+    platform_info: Optional[PlatformInfo] = None,
+) -> Path:
+    info = platform_info or detect_platform_info()
+    if info.os_family in ("macos", "windows"):
+        return resolve_user_directories(app_name=app_name, platform_info=info).logs_dir
+    return (fallback_base or _os_user_data_root(app_name, platform_info=info)) / "logs"
+
+
+def _os_cache_root(
+    app_name: str = "JARVIS",
+    fallback_base: Optional[Path] = None,
+    platform_info: Optional[PlatformInfo] = None,
+) -> Path:
+    info = platform_info or detect_platform_info()
+    if info.os_family in ("macos", "windows"):
+        return resolve_user_directories(app_name=app_name, platform_info=info).cache_dir
+    return (fallback_base or _os_user_data_root(app_name, platform_info=info)) / "cache"
 
 
 def is_standalone_runtime() -> bool:
@@ -59,18 +171,30 @@ def is_standalone_runtime() -> bool:
     )
 
 
-def resolve_app_paths(bundled_mode: bool = False) -> AppPaths:
+def resolve_app_paths(
+    bundled_mode: bool = False,
+    *,
+    platform_info: Optional[PlatformInfo] = None,
+) -> AppPaths:
     """Resolve config, private data, model assets, caches, and logs directories.
 
     Environment overrides (`JARVIS_DATA_DIR`, `JARVIS_CONFIG_DIR`, `JARVIS_MODELS_DIR`,
     `JARVIS_LOGS_DIR`, `JARVIS_RESOURCES_DIR`) take precedence for Tauri standalone bundles.
     """
+    info = platform_info or detect_platform_info()
     use_os_dirs = bundled_mode or is_standalone_runtime()
     resources_env = os.environ.get("JARVIS_RESOURCES_DIR", "").strip()
     resources_dir = Path(resources_env) if resources_env else Path.cwd()
-    base_data = _os_user_data_root() if use_os_dirs else Path.cwd()
+    base_data = _os_user_data_root(platform_info=info) if use_os_dirs else Path.cwd()
 
-    config_dir = Path(os.environ.get("JARVIS_CONFIG_DIR") or (base_data / "config"))
+    config_dir = Path(
+        os.environ.get("JARVIS_CONFIG_DIR")
+        or (
+            resolve_user_directories(platform_info=info).config_dir
+            if (use_os_dirs and info.os_family == "linux")
+            else (base_data / "config")
+        )
+    )
     data_dir = Path(os.environ.get("JARVIS_DATA_DIR") or (base_data / "data"))
     default_models = (
         resources_dir / "models"
@@ -80,11 +204,11 @@ def resolve_app_paths(bundled_mode: bool = False) -> AppPaths:
     models_dir = Path(os.environ.get("JARVIS_MODELS_DIR") or default_models)
     logs_dir = Path(
         os.environ.get("JARVIS_LOGS_DIR")
-        or (_os_logs_root("JARVIS", base_data) if use_os_dirs else (base_data / "logs"))
+        or (_os_logs_root("JARVIS", base_data, platform_info=info) if use_os_dirs else (base_data / "logs"))
     )
     cache_dir = Path(
         os.environ.get("JARVIS_CACHE_DIR")
-        or (_os_cache_root("JARVIS", base_data) if use_os_dirs else (base_data / "data" / "cache"))
+        or (_os_cache_root("JARVIS", base_data, platform_info=info) if use_os_dirs else (base_data / "data" / "cache"))
     )
     backups_dir = data_dir / "backups"
 

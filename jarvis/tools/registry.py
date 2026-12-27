@@ -99,6 +99,8 @@ class ToolRegistry:
         emergency_stop: Optional[EmergencyStopController] = None,
         audit_logger: Optional[AuditLogger] = None,
         authorized_roots: Optional[List[Path]] = None,
+        capability_registry: Optional[Any] = None,
+        permission_manager: Optional[Any] = None,
     ) -> None:
         self._tools: Dict[str, ToolDefinition] = {}
         self.approvals = approval_manager or ApprovalManager()
@@ -106,6 +108,30 @@ class ToolRegistry:
         self.audit = audit_logger or AuditLogger()
         self.authorized_roots = authorized_roots or default_authorized_roots()
         self.active_servers: Dict[str, Any] = {}
+        self._capability_registry = capability_registry
+        self.permission_manager = permission_manager
+
+    @property
+    def capability_registry(self) -> Any:
+        if self._capability_registry is None:
+            from jarvis.platform.registry import get_capability_registry
+
+            return get_capability_registry()
+        return self._capability_registry
+
+    def is_tool_platform_supported(self, name: str) -> bool:
+        """Return True if the tool is registered and supported on the active OS platform."""
+        if name not in self._tools:
+            return False
+        cap_reg = self.capability_registry
+        if cap_reg is None:
+            return True
+        from jarvis.platform.capabilities import CapabilityState
+
+        for cap in cap_reg.get_tool_requirements(name):
+            if cap_reg.get(cap).state == CapabilityState.UNSUPPORTED:
+                return False
+        return True
 
     def register(self, tool: ToolDefinition) -> None:
         self._tools[tool.name] = tool
@@ -116,8 +142,14 @@ class ToolRegistry:
     def list_tools(self) -> List[ToolDefinition]:
         return list(self._tools.values())
 
-    def get_ollama_tools(self) -> List[Dict[str, Any]]:
-        return [t.to_ollama_schema() for t in self._tools.values()]
+    def get_ollama_tools(self, *, respect_platform_capabilities: bool = False) -> List[Dict[str, Any]]:
+        if not respect_platform_capabilities:
+            return [t.to_ollama_schema() for t in self._tools.values()]
+        return [
+            t.to_ollama_schema()
+            for t in self._tools.values()
+            if self.is_tool_platform_supported(t.name)
+        ]
 
     async def execute(
         self,
@@ -169,6 +201,49 @@ class ToolRegistry:
             )
 
         args_dict = validated.model_dump()
+        cap_reg = self.capability_registry
+        if cap_reg is not None:
+            from jarvis.platform.capabilities import CapabilityState
+
+            for cap in cap_reg.get_tool_requirements(name):
+                cap_st = cap_reg.get(cap)
+                if cap_st.state == CapabilityState.UNSUPPORTED:
+                    self.audit.record(
+                        session_id=session_id,
+                        personality_id=personality_id,
+                        tool_name=name,
+                        risk_level=tool.risk_level,
+                        arguments=args_dict,
+                        status="platform_unsupported",
+                        error=cap_st.reason,
+                    )
+                    return ToolResult(
+                        success=False,
+                        verified=False,
+                        output=cap_st.reason,
+                        error=cap_st.reason,
+                        data={"unsupported_on_platform": True, "capability": cap, "os_family": cap_st.os_family},
+                    )
+        if self.permission_manager is not None:
+            allowed, deny_reason = self.permission_manager.authorize_tool_call(name, args_dict)
+            if not allowed:
+                self.audit.record(
+                    session_id=session_id,
+                    personality_id=personality_id,
+                    tool_name=name,
+                    risk_level=tool.risk_level,
+                    arguments=args_dict,
+                    status="permission_denied",
+                    error=deny_reason,
+                )
+                return ToolResult(
+                    success=False,
+                    verified=False,
+                    output=deny_reason or f"Permission denied for '{name}'.",
+                    error=deny_reason or "permission_denied",
+                    data={"permission_denied": True, "tool": name},
+                )
+
         risk = tool.evaluate_risk(validated)
 
         if risk == RiskLevel.BLOCKED:
@@ -184,7 +259,12 @@ class ToolRegistry:
             raise BlockedActionError(f"Action '{name}' is blocked by security policy.")
 
         if risk == RiskLevel.CONFIRMATION_REQUIRED:
-            approved = self.approvals.consume_if_approved(approval_id, name, args_dict)
+            approved = self.approvals.consume_if_approved(
+                approval_id,
+                name,
+                args_dict,
+                session_id=session_id,
+            )
             if not approved:
                 pending = self.approvals.create_pending(
                     tool_name=name,
@@ -202,10 +282,15 @@ class ToolRegistry:
                 )
                 raise ConfirmationRequiredError(pending)
 
+        eff_roots = (
+            self.permission_manager.get_authorized_roots()
+            if self.permission_manager is not None
+            else self.authorized_roots
+        )
         ctx = ToolContext(
             session_id=session_id,
             personality_id=personality_id,
-            authorized_roots=self.authorized_roots,
+            authorized_roots=eff_roots,
             approval_manager=self.approvals,
             emergency_stop=self.emergency_stop,
             server_registry=self.active_servers,

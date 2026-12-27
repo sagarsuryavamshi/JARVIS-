@@ -150,17 +150,28 @@ _ALIAS_TO_MATRIX_KEY: Dict[str, str] = {
 }
 
 
+def _default_app_availability_checker() -> Callable[[str], Dict[str, Any]]:
+    from jarvis.platform import get_platform_adapter
+
+    adapter = get_platform_adapter()
+    if adapter.os_family == "windows":
+        from jarvis.platform.windows_apps import get_windows_app_controller
+
+        return get_windows_app_controller().check_availability
+    from jarvis.tools.macos import check_application_availability
+
+    return check_application_availability
+
+
 def get_app_capability_matrix(
     *,
     live_check: bool = False,
     availability_checker: Optional[Callable[[str], Dict[str, Any]]] = None,
 ) -> Dict[str, Dict[str, Any]]:
-    """Return structured capability matrix across supported macOS applications."""
+    """Return structured capability matrix across supported desktop applications."""
     checker = availability_checker
     if live_check and checker is None:
-        from jarvis.tools.macos import check_application_availability
-
-        checker = check_application_availability
+        checker = _default_app_availability_checker()
 
     out: Dict[str, Dict[str, Any]] = {}
     for key, spec in APP_CAPABILITY_MATRIX.items():
@@ -267,11 +278,17 @@ def preflight_cross_app_plan(
     ):
         return "JARVIS does not read or overwrite your clipboard unless explicitly authorized."
 
-    checker = availability_checker
-    if checker is None:
-        from jarvis.tools.macos import check_application_availability
+    checker = availability_checker or _default_app_availability_checker()
 
-        checker = check_application_availability
+    open_app_steps = [
+        s
+        for s in plan.steps
+        if s.tool_name == "manage_application"
+        and str(s.arguments.get("action") or "open").strip().lower() in ("open", "")
+    ]
+    is_multi_app_open = len(open_app_steps) > 1 and len(open_app_steps) == len(plan.steps)
+    multi_app_missing: List[str] = []
+    multi_app_found = 0
 
     for step in plan.steps:
         inj_err = _check_terminal_command_injection(step)
@@ -285,15 +302,26 @@ def preflight_cross_app_plan(
                 info = checker(app_arg)
                 if workflow_context is not None:
                     workflow_context.register_target_app(app_arg, info)
+                if info.get("ambiguous"):
+                    cands = ", ".join(info.get("candidates") or [])
+                    return f"I found multiple applications matching '{app_arg}': {cands}. Which one would you like to open?"
                 if not info.get("installed", False):
+                    if is_multi_app_open:
+                        multi_app_missing.append(app_arg)
+                        continue
                     sug = info.get("suggestions") or []
                     alt = f" Available alternatives: {', '.join(sug)}." if sug else ""
                     key = _ALIAS_TO_MATRIX_KEY.get(app_arg.lower())
                     if key == "notes":
                         return (
-                            f"{app_arg} is unavailable for this operation on your Mac. "
+                            f"{app_arg} is unavailable for this operation on your computer. "
                             "I can save the notes as a Markdown document in Documents instead if you confirm."
                         )
-                    return f"'{app_arg}' is not installed on this Mac.{alt}"
+                    return f"'{app_arg}' is not installed on this computer.{alt}"
+                elif is_multi_app_open:
+                    multi_app_found += 1
+
+    if is_multi_app_open and multi_app_found == 0 and multi_app_missing:
+        return f"None of the requested applications ({', '.join(multi_app_missing)}) appear to be installed on this computer."
 
     return None

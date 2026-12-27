@@ -62,6 +62,93 @@ pub struct ShortcutStatus {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct DesktopPlatformDescriptor {
+    pub os: String,
+    pub arch: String,
+    pub session_type: String,
+    pub desktop_environment: Option<String>,
+    pub titlebar_style: String,
+    pub window_controls_side: String,
+    pub transparency_supported: bool,
+    pub always_on_top_supported: bool,
+    pub shortcut_modifier: String,
+    pub tray_supported: bool,
+    pub wayland_limitations: Vec<String>,
+}
+
+fn detect_linux_session_type() -> String {
+    if !cfg!(target_os = "linux") {
+        return "native".to_string();
+    }
+    if let Ok(st) = std::env::var("XDG_SESSION_TYPE") {
+        let low = st.trim().to_lowercase();
+        if !low.is_empty() {
+            return low;
+        }
+    }
+    if std::env::var("WAYLAND_DISPLAY").is_ok() {
+        return "wayland".to_string();
+    }
+    if std::env::var("DISPLAY").is_ok() {
+        return "x11".to_string();
+    }
+    "unknown".to_string()
+}
+
+fn build_platform_descriptor() -> DesktopPlatformDescriptor {
+    let os = std::env::consts::OS.to_string();
+    let arch = std::env::consts::ARCH.to_string();
+    let session_type = detect_linux_session_type();
+    let desktop_environment = if cfg!(target_os = "linux") {
+        std::env::var("XDG_CURRENT_DESKTOP")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
+    let is_macos = os == "macos";
+    let is_wayland = os == "linux" && session_type == "wayland";
+    let mut wayland_limitations = Vec::new();
+    if is_wayland {
+        wayland_limitations.push("Global X11 hotkeys may require compositor shortcuts on Wayland.".to_string());
+        wayland_limitations.push("Always-on-top & transparent floating overlay placement are compositor-managed.".to_string());
+    }
+
+    DesktopPlatformDescriptor {
+        os,
+        arch,
+        session_type,
+        desktop_environment,
+        titlebar_style: if is_macos {
+            "overlay_traffic_lights".to_string()
+        } else {
+            "custom_native_controls".to_string()
+        },
+        window_controls_side: if is_macos {
+            "left".to_string()
+        } else {
+            "right".to_string()
+        },
+        transparency_supported: !is_wayland,
+        always_on_top_supported: !is_wayland,
+        shortcut_modifier: if is_macos {
+            "Cmd".to_string()
+        } else {
+            "Ctrl".to_string()
+        },
+        tray_supported: true,
+        wayland_limitations,
+    }
+}
+
+#[tauri::command]
+fn get_desktop_platform_info() -> DesktopPlatformDescriptor {
+    build_platform_descriptor()
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct MonitorRect {
     pub name: String,
     pub x: i32,
@@ -94,6 +181,8 @@ pub struct FloatingRuntimeState {
     pub picker_active: Arc<AtomicBool>,
     pub pending_fs_nav: Mutex<Option<String>>,
     pub pending_fs_trans: Mutex<Option<String>>,
+    pub last_floating_frame: Mutex<Option<(i32, i32, u32, u32, bool, bool)>>,
+    pub last_saved_main_bounds: Mutex<Option<(i32, i32, u32, u32)>>,
 }
 
 impl FloatingRuntimeState {
@@ -111,6 +200,8 @@ impl FloatingRuntimeState {
             picker_active: Arc::new(AtomicBool::new(false)),
             pending_fs_nav: Mutex::new(None),
             pending_fs_trans: Mutex::new(None),
+            last_floating_frame: Mutex::new(None),
+            last_saved_main_bounds: Mutex::new(None),
         }
     }
 }
@@ -142,9 +233,19 @@ fn save_main_window_bounds(win: &WebviewWindow) {
     if w < 520 || h < 420 {
         return;
     }
+    let x = (pos.x as f64 / scale).round() as i32;
+    let y = (pos.y as f64 / scale).round() as i32;
+    let key = (x, y, w, h);
+    let st = win.app_handle().state::<FloatingRuntimeState>();
+    if st.last_saved_main_bounds.lock().ok().and_then(|g| *g) == Some(key) {
+        return;
+    }
+    if let Ok(mut g) = st.last_saved_main_bounds.lock() {
+        *g = Some(key);
+    }
     let bounds = SavedWindowBounds {
-        x: (pos.x as f64 / scale).round() as i32,
-        y: (pos.y as f64 / scale).round() as i32,
+        x,
+        y,
         width: w,
         height: h,
     };
@@ -537,10 +638,11 @@ fn apply_app_mode(app: &AppHandle, target_mode: &str, nav_action: Option<String>
             });
         }
         if let Some(float_win) = app.get_webview_window("floating") {
+            emit_visibility(app, "floating", false);
             let _ = float_win.emit("mode-transition", "floating-to-desktop");
             let app_clone = app.clone();
             tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(75)).await;
                 let still_desktop = app_clone
                     .state::<FloatingRuntimeState>()
                     .mode
@@ -552,7 +654,6 @@ fn apply_app_mode(app: &AppHandle, target_mode: &str, nav_action: Option<String>
                         let _ = fw.set_focusable(false);
                         let _ = fw.hide();
                     }
-                    emit_visibility(&app_clone, "floating", false);
                 }
             });
         }
@@ -608,6 +709,8 @@ fn apply_app_mode(app: &AppHandle, target_mode: &str, nav_action: Option<String>
                 });
             });
         } else {
+            // Pause main WebGL loop immediately so both GPU canvases never contend during transition
+            emit_visibility(app, "main", false);
             let _ = float_win.show();
             configure_macos_floating_window(&float_win, aot, true);
             emit_visibility(app, "floating", true);
@@ -617,22 +720,7 @@ fn apply_app_mode(app: &AppHandle, target_mode: &str, nav_action: Option<String>
             }
             if let Some(main_win) = app.get_webview_window("main") {
                 let _ = main_win.emit("mode-transition", transition_name);
-                let app_clone = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(160)).await;
-                    let current_mode = app_clone
-                        .state::<FloatingRuntimeState>()
-                        .mode
-                        .lock()
-                        .map(|g| g.clone())
-                        .unwrap_or_default();
-                    if current_mode == "floating" {
-                        if let Some(mw) = app_clone.get_webview_window("main") {
-                            let _ = mw.hide();
-                        }
-                        emit_visibility(&app_clone, "main", false);
-                    }
-                });
+                let _ = main_win.hide();
             }
         }
     } else {
@@ -795,18 +883,36 @@ fn set_floating_frame(
         snap_edges,
     );
 
-    #[cfg(not(target_os = "macos"))]
-    let _ = win.set_always_on_top(always_on_top);
-    let _ = win.set_focusable(focusable);
-    let _ = win.set_size(Size::Logical(LogicalSize::new(width as f64, height as f64)));
-    let _ = win.set_position(Position::Logical(LogicalPosition::new(cx as f64, cy as f64)));
-    let is_floating_mode = app
-        .state::<FloatingRuntimeState>()
-        .mode
-        .lock()
-        .map(|g| g.as_str() == "floating")
-        .unwrap_or(false);
-    configure_macos_floating_window(&win, always_on_top, is_floating_mode);
+    let st = app.state::<FloatingRuntimeState>();
+    let next_tuple = (cx, cy, width, height, focusable, always_on_top);
+    let prev_tuple = st.last_floating_frame.lock().ok().and_then(|g| *g);
+    if prev_tuple != Some(next_tuple) {
+        if let Ok(mut g) = st.last_floating_frame.lock() {
+            *g = Some(next_tuple);
+        }
+        let size_changed = prev_tuple.map(|p| (p.2, p.3) != (width, height)).unwrap_or(true);
+        let pos_changed = prev_tuple.map(|p| (p.0, p.1) != (cx, cy)).unwrap_or(true);
+        let focus_changed = prev_tuple.map(|p| p.4 != focusable).unwrap_or(true);
+        let aot_changed = prev_tuple.map(|p| p.5 != always_on_top).unwrap_or(true);
+
+        if focus_changed {
+            let _ = win.set_focusable(focusable);
+        }
+        if size_changed {
+            let _ = win.set_size(Size::Logical(LogicalSize::new(width as f64, height as f64)));
+        }
+        if pos_changed {
+            let _ = win.set_position(Position::Logical(LogicalPosition::new(cx as f64, cy as f64)));
+        }
+        #[cfg(not(target_os = "macos"))]
+        if aot_changed {
+            let _ = win.set_always_on_top(always_on_top);
+        }
+        if aot_changed || size_changed {
+            let is_floating_mode = st.mode.lock().map(|g| g.as_str() == "floating").unwrap_or(false);
+            configure_macos_floating_window(&win, always_on_top, is_floating_mode);
+        }
+    }
     if focusable {
         let _ = win.set_focus();
     }
@@ -957,16 +1063,46 @@ fn send_native_notification(title: String, body: String) -> Result<(), String> {
             .spawn()
             .map_err(|e| e.to_string())?;
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = (title, body);
+    #[cfg(target_os = "linux")]
+    {
+        let clean_t = title.trim().replace('\n', " ");
+        let clean_b = body.trim().replace('\n', " ");
+        let _ = std::process::Command::new("notify-send")
+            .args(["--app-name=JARVIS", &clean_t, &clean_b])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let esc = |s: &str| s.replace('\'', "''").replace('\n', " ").replace('\r', " ");
+        let t = esc(title.trim());
+        let b = esc(body.trim());
+        let ps = format!(
+            "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
+            $xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
+            $nodes = $xml.GetElementsByTagName('text'); \
+            $nodes.Item(0).AppendChild($xml.CreateTextNode('{}')) > $null; \
+            $nodes.Item(1).AppendChild($xml.CreateTextNode('{}')) > $null; \
+            $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
+            [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('JARVIS').Show($toast)",
+            t, b
+        );
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
     Ok(())
 }
 
 #[tauri::command]
-fn open_macos_privacy_pane(pane: String) -> Result<(), String> {
+fn open_system_privacy_pane(pane: String) -> Result<(), String> {
+    let key = pane.trim().to_lowercase();
     #[cfg(target_os = "macos")]
     {
-        let url = match pane.trim().to_lowercase().as_str() {
+        let url = match key.as_str() {
             "microphone" => "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
             "camera" => "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera",
             "screen_recording" => "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
@@ -982,14 +1118,58 @@ fn open_macos_privacy_pane(pane: String) -> Result<(), String> {
             .spawn()
             .map_err(|e| e.to_string())?;
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = pane;
+    #[cfg(target_os = "windows")]
+    {
+        let uri = match key.as_str() {
+            "microphone" => "ms-settings:privacy-microphone",
+            "camera" => "ms-settings:privacy-webcam",
+            "notifications" => "ms-settings:notifications",
+            "bluetooth" => "ms-settings:bluetooth",
+            "wifi" => "ms-settings:network-wifi",
+            "files" => "ms-settings:privacy-broadfilesystemaccess",
+            _ => "ms-settings:privacy",
+        };
+        std::process::Command::new("explorer")
+            .arg(uri)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let panel = match key.as_str() {
+            "microphone" | "camera" | "screen_recording" => "privacy",
+            "notifications" => "notifications",
+            "bluetooth" => "bluetooth",
+            "wifi" => "wifi",
+            _ => "privacy",
+        };
+        if std::process::Command::new("gnome-control-center")
+            .arg(panel)
+            .spawn()
+            .is_err()
+        {
+            let _ = std::process::Command::new("systemsettings").spawn();
+        }
+    }
     Ok(())
+}
+
+#[tauri::command]
+fn open_macos_privacy_pane(pane: String) -> Result<(), String> {
+    open_system_privacy_pane(pane)
 }
 
 #[tauri::command]
 fn simulate_system_wake(app: AppHandle) {
     let _ = app.emit("system-wake", true);
+}
+
+fn mic_shortcut_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌥M"
+    } else {
+        "Alt+M"
+    }
 }
 
 #[tauri::command]
@@ -1010,12 +1190,13 @@ fn sync_tray_state(
             .status_connection
             .set_text(format!("Status: {}", status_label));
         let _ = handles.show_floating.set_enabled(floating_enabled);
+        let hint = mic_shortcut_hint();
         let mic_txt = if !mic_active {
-            "Enable Voice Mic (⌥M)"
+            format!("Enable Voice Mic ({})", hint)
         } else if mic_muted {
-            "Unmute Microphone (⌥M)"
+            format!("Unmute Microphone ({})", hint)
         } else {
-            "Mute Microphone (⌥M)"
+            format!("Mute Microphone ({})", hint)
         };
         let _ = handles.toggle_mic.set_text(mic_txt);
         let is_friday = personality_id.eq_ignore_ascii_case("friday");
@@ -1049,15 +1230,32 @@ fn setup_tray_menu(app: &AppHandle) -> Result<(), String> {
     let status_connection =
         MenuItem::with_id(app, "status_connection", "Status: Connecting…", false, None::<&str>)
             .map_err(|e| e.to_string())?;
-    let open_app = MenuItem::with_id(app, "open_app", "Open JARVIS (⌥⇧J)", true, None::<&str>)
+    let (open_lbl, show_lbl, mic_lbl, pref_lbl, quit_lbl) = if cfg!(target_os = "macos") {
+        (
+            "Open JARVIS (⌥⇧J)",
+            "Show Floating Assistant (⌥J)",
+            "Mute Microphone (⌥M)",
+            "Preferences… (⌘,)",
+            "Quit JARVIS (⌘Q)",
+        )
+    } else {
+        (
+            "Open JARVIS (Alt+Shift+J)",
+            "Show Floating Assistant (Alt+J)",
+            "Mute Microphone (Alt+M)",
+            "Preferences… (Ctrl+,)",
+            "Quit JARVIS (Ctrl+Q)",
+        )
+    };
+    let open_app = MenuItem::with_id(app, "open_app", open_lbl, true, None::<&str>)
         .map_err(|e| e.to_string())?;
-    let show_float = MenuItem::with_id(app, "show_floating", "Show Floating Assistant (⌥J)", true, None::<&str>)
+    let show_float = MenuItem::with_id(app, "show_floating", show_lbl, true, None::<&str>)
         .map_err(|e| e.to_string())?;
     let hide_float = MenuItem::with_id(app, "hide_floating", "Hide Floating Assistant", true, None::<&str>)
         .map_err(|e| e.to_string())?;
     let new_chat = MenuItem::with_id(app, "new_chat", "New Conversation", true, None::<&str>)
         .map_err(|e| e.to_string())?;
-    let toggle_mic = MenuItem::with_id(app, "toggle_mic", "Mute Microphone (⌥M)", true, None::<&str>)
+    let toggle_mic = MenuItem::with_id(app, "toggle_mic", mic_lbl, true, None::<&str>)
         .map_err(|e| e.to_string())?;
     let switch_jarvis = MenuItem::with_id(app, "switch_jarvis", "✓ J.A.R.V.I.S.", true, None::<&str>)
         .map_err(|e| e.to_string())?;
@@ -1069,11 +1267,11 @@ fn setup_tray_menu(app: &AppHandle) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let dash_tasks = MenuItem::with_id(app, "dash_tasks", "Agent Activity", true, None::<&str>)
         .map_err(|e| e.to_string())?;
-    let settings = MenuItem::with_id(app, "settings", "Preferences… (⌘,)", true, None::<&str>)
+    let settings = MenuItem::with_id(app, "settings", pref_lbl, true, None::<&str>)
         .map_err(|e| e.to_string())?;
     let about = MenuItem::with_id(app, "about", "About JARVIS", true, None::<&str>)
         .map_err(|e| e.to_string())?;
-    let quit = MenuItem::with_id(app, "quit", "Quit JARVIS (⌘Q)", true, None::<&str>)
+    let quit = MenuItem::with_id(app, "quit", quit_lbl, true, None::<&str>)
         .map_err(|e| e.to_string())?;
 
     let sep0 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
@@ -1193,12 +1391,21 @@ fn setup_tray_menu(app: &AppHandle) -> Result<(), String> {
             }
         });
 
-    let tmpl = tauri::image::Image::new(
-        include_bytes!("../icons/tray-template.rgba"),
-        44,
-        44,
-    );
-    builder = builder.icon_templated(tmpl);
+    #[cfg(target_os = "macos")]
+    {
+        let tmpl = tauri::image::Image::new(
+            include_bytes!("../icons/tray-template.rgba"),
+            44,
+            44,
+        );
+        builder = builder.icon_templated(tmpl);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(ico) = app.default_window_icon().cloned() {
+            builder = builder.icon(ico);
+        }
+    }
 
     builder.build(app).map_err(|e| e.to_string())?;
     Ok(())
@@ -1327,13 +1534,20 @@ fn register_global_shortcuts_with_map(
                         registered: true,
                         error: None,
                     }),
-                    Err(err) => statuses.push(ShortcutStatus {
-                        id: id.to_string(),
-                        combo,
-                        description: desc.to_string(),
-                        registered: false,
-                        error: Some(err.to_string()),
-                    }),
+                    Err(err) => {
+                        let msg = if cfg!(target_os = "linux") && detect_linux_session_type() == "wayland" {
+                            format!("{} (Wayland global hotkeys may require compositor settings; in-app shortcuts remain active.)", err)
+                        } else {
+                            err.to_string()
+                        };
+                        statuses.push(ShortcutStatus {
+                            id: id.to_string(),
+                            combo,
+                            description: desc.to_string(),
+                            registered: false,
+                            error: Some(msg),
+                        });
+                    }
                 }
             }
             Err(err) => statuses.push(ShortcutStatus {
@@ -1397,6 +1611,7 @@ pub fn run() {
             is_window_visible,
             restart_backend,
             get_app_mode,
+            get_desktop_platform_info,
             switch_app_mode,
             get_floating_monitors,
             set_floating_frame,
@@ -1405,6 +1620,7 @@ pub fn run() {
             set_floating_enabled,
             set_close_behavior,
             send_native_notification,
+            open_system_privacy_pane,
             open_macos_privacy_pane,
             simulate_system_wake,
             sync_tray_state,
@@ -1446,6 +1662,11 @@ pub fn run() {
             }
 
             if let Some(mw) = app.get_webview_window("main") {
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = mw.set_decorations(false);
+                    let _ = mw.set_shadow(true);
+                }
                 restore_main_window_bounds(app.handle(), &mw);
             }
 
