@@ -782,17 +782,6 @@ class JarvisEngine:
             path=Path(settings.desktop_settings_path).parent / "browser_diagnostics.json"
         )
         self.browser_activities = BrowserActivityRegistry()
-        if hasattr(self, "permissions"):
-            self.permissions.invalidate_cache()
-            if not getattr(cfg.privacy, "camera_enabled", True):
-                self.camera.stop()
-            if not getattr(cfg.privacy, "screen_understanding_enabled", True):
-                self.vision.screen.stop_session()
-            if not getattr(cfg.privacy, "voice_enabled", True) and self.capabilities.voice_input is not None:
-                vp = self.capabilities.voice_input
-                set_m = getattr(vp, "set_muted", None)
-                if callable(set_m):
-                    set_m(True)
         configure_browser_security_policy(self.desktop_settings.get)
         self.attachments = attachment_manager or AttachmentManager(
             base_dir=settings.attachments_dir,
